@@ -1,16 +1,13 @@
 // Offline evaluation, with no camera. The PNG stills in ../samples are scored as startup
 // pictures against H.264 at the same byte count, and any clips there - recorded ones
 // (../samples/*.mp4) or YUV4MPEG2 test sequences (../samples/*.y4m) - are played through the
-// full call session, both wires, exactly as the window runs them.
-#include <SDKDDKVer.h>
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <objbase.h>
-
+// full call session, both wires, exactly as the window runs them. Where H.264 is unavailable,
+// as on Linux, its columns are left unscored and the output says why.
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "baseline.h"
@@ -26,22 +23,32 @@ namespace
 	constexpr int frame_width = 640;
 	constexpr int frame_height = 480;
 
-	std::wstring samples_folder()
+	// The samples whose extension is this one, ignoring case as Windows' file system does, by name.
+	std::vector<std::filesystem::path> sample_files(const char* extension)
 	{
-		return asset_path(L"..\\samples\\");
-	}
-
-	std::vector<std::wstring> sample_files(const wchar_t* pattern)
-	{
-		std::vector<std::wstring> names;
-		WIN32_FIND_DATAW found = {};
-		const HANDLE search = FindFirstFileW((samples_folder() + pattern).c_str(), &found);
-		if (search == INVALID_HANDLE_VALUE) return names;
-		do names.emplace_back(found.cFileName);
-		while (FindNextFileW(search, &found));
-		FindClose(search);
+		std::vector<std::filesystem::path> names;
+		const std::string wanted = extension;
+		std::error_code error;
+		for (std::filesystem::directory_iterator entry(samples_folder(), error), end; !error && entry != end;
+		     entry.increment(error))
+		{
+			const std::filesystem::path name = entry->path().filename();
+			const auto found = name.extension().native();
+			const bool matches = found.size() == wanted.size() &&
+			                     std::equal(found.begin(), found.end(), wanted.begin(), [](const auto a, const char b)
+			{ return (a >= 'A' && a <= 'Z' ? a - 'A' + 'a' : a) == b; });
+			std::error_code kind;
+			if (matches && entry->is_regular_file(kind)) names.push_back(name);
+		}
 		std::sort(names.begin(), names.end());
 		return names;
+	}
+
+	// A sample's name as the output prints it, in UTF-8.
+	std::string display_name(const std::filesystem::path& name)
+	{
+		const auto text = name.u8string();
+		return std::string(text.begin(), text.end());
 	}
 
 	image_u8 face_importance_map(const video_frame& frame, const face_analysis& faces)
@@ -169,17 +176,12 @@ namespace
 
 	int evaluate_stills(face_detector& detector)
 	{
-		const std::vector<std::wstring> names = sample_files(L"*.png");
+		const std::vector<std::filesystem::path> names = sample_files(".png");
 		if (names.empty())
 		{
 			std::printf("no PNG samples found\n");
 			return 1;
 		}
-
-		std::printf("still,faces,lowban_kbit,lowban_psnr,lowban_face_psnr,lowban_landmark_error_pct,"
-		            "h264_kbit,h264_psnr,h264_face_psnr,h264_landmark_error_pct,"
-		            "h264_face_offset_kbit,h264_face_offset_psnr,h264_face_offset_face_psnr,"
-		            "h264_face_offset_landmark_error_pct\n");
 
 		tally lowban_total;
 		tally h264_total;
@@ -188,15 +190,33 @@ namespace
 		double h264_kbit = 0.0;
 		double offset_kbit = 0.0;
 		int scored = 0;
+		bool header_printed = false;
 		std::string h264_error;
 
-		for (const std::wstring& name : names)
+		for (const std::filesystem::path& name : names)
 		{
 			video_frame frame;
-			if (!load_still(samples_folder() + name, frame_width, frame_height, frame))
+			std::string still_error;
+			const still_result loaded = load_still(samples_folder() / name, frame_width, frame_height, frame,
+			                                       still_error);
+			// A platform that cannot decode pictures at all scores no still, which is no failure of the samples'.
+			if (loaded == still_result::unsupported)
 			{
-				std::printf("could not decode %ls\n", name.c_str());
+				std::printf("stills not scored: %s\n", still_error.c_str());
+				return 0;
+			}
+			if (loaded != still_result::loaded)
+			{
+				std::printf("could not decode %s: %s\n", display_name(name).c_str(), still_error.c_str());
 				continue;
+			}
+			if (!header_printed)
+			{
+				header_printed = true;
+				std::printf("still,faces,lowban_kbit,lowban_psnr,lowban_face_psnr,lowban_landmark_error_pct,"
+				            "h264_kbit,h264_psnr,h264_face_psnr,h264_landmark_error_pct,"
+				            "h264_face_offset_kbit,h264_face_offset_psnr,h264_face_offset_face_psnr,"
+				            "h264_face_offset_landmark_error_pct\n");
 			}
 
 			const face_analysis faces = analyse_faces(detector, frame.luma);
@@ -214,7 +234,7 @@ namespace
 			image_u8 lowban_picture;
 			if (!wire.decode(packet, lowban_decoded) || !wire.show(lowban_picture))
 			{
-				std::printf("could not decode the low-ban startup for %ls\n", name.c_str());
+				std::printf("could not decode the low-ban startup for %s\n", display_name(name).c_str());
 				continue;
 			}
 			const size_t lowban_bytes = packet.bytes.size();
@@ -227,7 +247,8 @@ namespace
 			std::vector<uint8_t> offset_bytes;
 			image_u8 h264_picture;
 			image_u8 offset_picture;
-			if (h264_error.empty() &&
+			const bool h264_working = h264_error.empty();
+			if (h264_working &&
 			    h264_still(coded, coded_boxes(faces), 0, lowban_bytes, h264_bytes, h264_picture, h264_error) &&
 			    h264_still(coded, coded_boxes(faces), baseline_face_offset, lowban_bytes, offset_bytes, offset_picture,
 			               h264_error))
@@ -235,8 +256,13 @@ namespace
 				h264_scores = score_still(h264_picture, frame, faces, importance, detector);
 				offset_scores = score_still(offset_picture, frame, faces, importance, detector);
 			}
+			else if (h264_working)
+			{
+				std::printf("H.264 baseline unavailable, so its columns are not scored from here on: %s\n",
+				            h264_error.c_str());
+			}
 
-			std::printf("%ls,%zu,%.1f", name.c_str(), faces.points.size(), lowban_bytes * 8.0 / 1000.0);
+			std::printf("%s,%zu,%.1f", display_name(name).c_str(), faces.points.size(), lowban_bytes * 8.0 / 1000.0);
 			print_scores(lowban_scores);
 			std::printf(",%.1f", h264_bytes.size() * 8.0 / 1000.0);
 			print_scores(h264_scores);
@@ -254,7 +280,6 @@ namespace
 		}
 
 		if (scored == 0) return 1;
-		if (!h264_error.empty()) std::printf("h264 unavailable: %s\n", h264_error.c_str());
 		std::printf("mean,%d,%.1f", scored, lowban_kbit / scored);
 		print_scores(lowban_total);
 		std::printf(",%.1f", h264_kbit / scored);
@@ -271,17 +296,17 @@ namespace
 		return seconds > 0.0 ? bytes * 8.0 / seconds / 1000.0 : 0.0;
 	}
 
-	std::vector<std::wstring> clip_files()
+	std::vector<std::filesystem::path> clip_files()
 	{
-		std::vector<std::wstring> names = sample_files(L"*.mp4");
-		const std::vector<std::wstring> streams = sample_files(L"*.y4m");
+		std::vector<std::filesystem::path> names = sample_files(".mp4");
+		const std::vector<std::filesystem::path> streams = sample_files(".y4m");
 		names.insert(names.end(), streams.begin(), streams.end());
 		return names;
 	}
 
 	void evaluate_clips(face_detector& detector)
 	{
-		const std::vector<std::wstring> names = clip_files();
+		const std::vector<std::filesystem::path> names = clip_files();
 		if (names.empty())
 		{
 			std::printf("no clips in samples/ - record one with the Record clip button, or add a .y4m sequence, "
@@ -298,13 +323,13 @@ namespace
 		            "h264_uniform_kbit_per_second,h264_uniform_psnr,h264_uniform_face_psnr,"
 		            "h264_uniform_landmark_error_pct,h264_uniform_mouth_error_pct\n");
 
-		for (const std::wstring& name : names)
+		for (const std::filesystem::path& name : names)
 		{
 			clip_reader reader;
 			std::string error;
-			if (!reader.open(samples_folder() + name, frame_width, frame_height, error))
+			if (!reader.open(samples_folder() / name, frame_width, frame_height, error))
 			{
-				std::printf("could not open %ls: %s\n", name.c_str(), error.c_str());
+				std::printf("could not open %s: %s\n", display_name(name).c_str(), error.c_str());
 				continue;
 			}
 
@@ -319,6 +344,7 @@ namespace
 			tally lowban_scores;
 			tally h264_scores;
 			tally uniform_scores;
+			std::string h264_status;
 			video_frame frame;
 			double seconds = 0.0;
 			double first = -1.0;
@@ -336,10 +362,13 @@ namespace
 				lowban_scores.add(offset_state.lowban);
 				h264_scores.add(offset_state.baseline);
 				uniform_scores.add(uniform_state.baseline);
+				h264_status = offset_state.baseline_status;
 				++frames;
 			}
-			if (!error.empty()) std::printf("%ls stopped early: %s\n", name.c_str(), error.c_str());
+			const std::string clip = display_name(name);
+			if (!error.empty()) std::printf("%s stopped early: %s\n", clip.c_str(), error.c_str());
 			if (frames == 0) continue;
+			if (!h264_status.empty()) std::printf("%s: %s\n", clip.c_str(), h264_status.c_str());
 
 			// Steady rates leave out each wire's startup picture, which is reported on its own.
 			const double duration = last + 1.0 / packet_hz;
@@ -353,7 +382,7 @@ namespace
 			                                                packet_header_bytes,
 			                                            duration);
 
-			std::printf("%ls,%d,%.2f", name.c_str(), frames, duration);
+			std::printf("%s,%d,%.2f", clip.c_str(), frames, duration);
 			std::printf(",%.1f,%.1f,%.1f,%.1f,%.1f", sums.lowban_startup_bytes * 8.0 / 1000.0,
 			            kbit_per_second(sums.lowban_bytes, duration),
 			            kbit_per_second(sums.lowban_geometry_bytes, duration), sums.lowban_packets / duration,
@@ -371,42 +400,32 @@ namespace
 		}
 	}
 }
+
+// Called on run_on_mta's thread, in the apartment Media Foundation needs.
 int run_sample_evaluation()
 {
-	const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-	const bool uninitialise = SUCCEEDED(com);
-	if (FAILED(com) && com != RPC_E_CHANGED_MODE)
-	{
-		std::printf("could not initialise COM (0x%08lx)\n", static_cast<unsigned long>(com));
-		return 1;
-	}
+	const media_foundation media;
+	face_detector detector;
 
-	int result = 1;
-	{
-		const media_foundation media;
-		face_detector detector;
+	const int result = evaluate_stills(detector);
+	evaluate_clips(detector);
 
-		result = evaluate_stills(detector);
-		evaluate_clips(detector);
+	std::printf("packet_hz,%d\n", packet_hz);
+	std::printf("packet_cap_bytes,%zu\n", packet_cap_bytes);
+	std::printf("call_kbit_per_second,%d\n", call_kbit_per_second);
 
-		std::printf("packet_hz,%d\n", packet_hz);
-		std::printf("packet_cap_bytes,%zu\n", packet_cap_bytes);
-		std::printf("call_kbit_per_second,%d\n", call_kbit_per_second);
+	// An encoder that refuses region of interest offsets codes the face-offset columns
+	// exactly like the uniform ones; this says which happened.
+	h264_settings probe;
+	probe.width = frame_width / coded_scale;
+	probe.height = frame_height / coded_scale;
+	probe.frames_per_second = packet_hz;
+	probe.kbit_per_second = call_kbit_per_second;
+	probe.face_offset = baseline_face_offset;
+	h264_wire wire;
+	std::string probe_error;
+	std::printf("h264_face_offset_active,%d\n", wire.open(probe, probe_error) && wire.face_offset_active() ? 1 : 0);
+	std::printf("audio_link_allowance_kbit_per_second,%.1f\n", audio_link_kbit_per_second());
 
-		// An encoder that refuses region of interest offsets codes the face-offset columns
-		// exactly like the uniform ones; this says which happened.
-		h264_settings probe;
-		probe.width = frame_width / coded_scale;
-		probe.height = frame_height / coded_scale;
-		probe.frames_per_second = packet_hz;
-		probe.kbit_per_second = call_kbit_per_second;
-		probe.face_offset = baseline_face_offset;
-		h264_wire wire;
-		std::string probe_error;
-		std::printf("h264_face_offset_active,%d\n", wire.open(probe, probe_error) && wire.face_offset_active() ? 1 : 0);
-		std::printf("audio_link_allowance_kbit_per_second,%.1f\n", audio_link_kbit_per_second());
-	}
-
-	if (uninitialise) CoUninitialize();
 	return result;
 }

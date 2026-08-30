@@ -72,7 +72,8 @@ std::vector<detected_face> face_detector::detect(const image_u8& luma)
 	libmug::detect_options options;
 	options.confidence = detect_confidence;
 	options.edge = detect_edge;
-	libmug::face_set found = network->detect(view, options);
+	// None where libmug cannot read the view: a failed detection's value is no faces.
+	libmug::face_set found = *network->detect(view, options);
 
 	if (found.faces.size() > max_faces)
 	{

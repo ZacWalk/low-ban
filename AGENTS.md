@@ -1,6 +1,6 @@
 # AGENTS
 
-`low-ban` is an experimental Windows application for low bandwidth video communication;
+`low-ban` is an experimental Windows and Linux application for low bandwidth video communication;
 [README.md](README.md) says what it does and how to build it.
 
 **Read [docs/design.md](docs/design.md) first.** It is the single source of truth for the
@@ -10,10 +10,17 @@ do not duplicate its content in other markdown files.
 
 ## Essentials
 
-- C++20 at the libdesktop presentation boundary in `main.cpp`; the processing modules stay
-  C++17-compatible. Win32 and Media Foundation; `Debug|x64` and `Release|x64` only.
+- C++20 at the libdesktop boundary - `main.cpp`; the engine, which asks libdesktop's platform
+  where the executable is and what the time is, and runs its threads as `platform::start_thread`
+  loops; and `capture.cpp`, which decodes stills and readies the console's media thread through
+  it - while the processing modules stay C++17-compatible. x64 `Debug` and `Release` only, on
+  two platforms. Windows is Win32 and Media Foundation, built with MSVC. Linux is GCC over
+  libdesktop's SDL3 backend and V4L2 for the camera; it has no H.264 baseline, no clip recording
+  and no MP4 replay, because it ships no H.264 codec. Stills decode through libdesktop's image
+  decoding on both.
 - No Windows AI APIs and no third-party codec libraries; the H.264 baseline uses the encoder
-  and decoder that ship with Windows. Faces come from [libmug](https://github.com/ZacWalk/libmug),
+  and decoder that ship with Windows, so where there are none - Linux - the wire does not open
+  and says why, and no codec library fills the gap. Faces come from [libmug](https://github.com/ZacWalk/libmug),
   built from a sibling `../libmug` checkout when there is one or else its pinned commit, with
   `LIBMUG_RECOGNITION` off; YuNet's weights and their BSD notice live there, not here. A face
   is its box and libmug's five landmarks, in libmug's order and left-to-right face order.
@@ -21,24 +28,29 @@ do not duplicate its content in other markdown files.
   hand. Rerun the tool - in a virtual environment with `tools/requirements.txt` - when changing
   how the prior is learned, and quote its report: faces, people, how much the five points
   explain, and each feature's share of the rest.
-- Build, launch, test and evaluate through `dd.ps1`. The [dd](https://github.com/ZacWalk/dd)
+- Build, launch, test and evaluate through `dd.ps1` on Windows. The [dd](https://github.com/ZacWalk/dd)
   build driver is vendored unmodified - `dd.ps1` and `.dd/`, with hashes in
   [docs/dd-upstream.json](docs/dd-upstream.json) - so never edit it. Project settings and the
   `evaluate` command live in `dd.psd1`, and `.\dd.ps1 commands --json` lists project commands.
   dd's [two modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes) and
   [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands) are documented
-  upstream.
+  upstream. dd does not build GUI targets on Linux yet, so there the `linux-debug` and
+  `linux-release` presets build and test directly, as the [README](README.md#linux) shows;
+  `evaluate` runs through dd on both.
 - Add a check to `src/selftest.cpp` for anything that can be tested without a camera, and
   run `.\dd.ps1 test --label low-ban` before finishing; it runs `/test` in both
-  configurations. Checks that need Media Foundation's H.264 encoder skip, not fail, where
-  Windows lacks it or where the child-process probe finds it crashes; keep it that way. The
+  configurations, and `low_ban_agent`, the agent session's smoke test, which leaves the camera
+  off. On Linux run `ctest --preset linux-debug -L low-ban` and its Release twin.
+  Checks that need Media Foundation's H.264 encoder skip, not fail, where Windows lacks it,
+  where the child-process probe finds it crashes, and on Linux; keep it that way. The
   probe fails on GitHub's Windows Server runners, so CI does not exercise H.264 and those
-  checks run only on a machine whose encoder works.
+  checks run only on a Windows machine whose encoder works.
 - `dd.ps1 evaluate` scores `samples/*.png` against H.264 at equal bytes and replays any
   `samples/*.mp4` and `samples/*.y4m` through the call session; the reference figures use the
   video-conferencing sequences named in [docs/design.md](docs/design.md#quality-evaluation).
   Use it when changing either wire, the importance map, the warp, rate control, or anything
-  that moves a rate, distortion or landmark error number, and compare with those figures.
+  that moves a rate, distortion or landmark error number, and compare with those figures, which
+  are Windows': only there does H.264 run beside low-ban.
 - Quote payload, quality and landmark error together. A PSNR gain bought with more bytes is
   not an improvement, and neither is the reverse. Both wires share `call_kbit_per_second`, but
   H.264's rate control misses its target at low rates, so quote what each wire actually spent.
@@ -58,12 +70,18 @@ do not duplicate its content in other markdown files.
   PATH, the only place dd looks; Visual Studio installs one in `VC\Tools\Llvm\x64\bin`. A
   table laid out by hand, such as the codec's scan order, is fenced with
   `// clang-format off` and `// clang-format on`.
-- Both targets build at `/W4` with no warnings in Debug and Release, and `.clang-tidy` names
-  the bug-finding and performance checks the code is kept clean against; a deliberate
-  exception is a `// NOLINT(check): reason` on its line. `expression-prior.cpp`, the generated
-  table, is fenced with `// clang-format off` and `// clang-format on` as the tool writes it.
+- Both targets build without warnings in Debug and Release, at `/W4` with MSVC and
+  `-Wall -Wextra` with GCC, and `.clang-tidy` names the bug-finding and performance checks the
+  code is kept clean against; a deliberate exception is a `// NOLINT(check): reason` on its
+  line. `expression-prior.cpp`, the generated table, is fenced with `// clang-format off` and
+  `// clang-format on` as the tool writes it.
 - `image.h`, `entropy.h` and `warp.h` must stay free of Windows headers so the self test can use
-  them; `baseline.h` and `capture.h` keep Media Foundation behind their implementations.
+  them. `baseline.h` and `capture.h` keep each platform behind their implementations: Media
+  Foundation in `baseline.cpp` and `capture-windows.cpp`, V4L2 in `capture-linux.cpp`, Linux's
+  missing H.264 in `baseline-linux.cpp`, and what both share - stills through libdesktop's image
+  decoding, y4m replay and the conversions - in `capture.cpp`. A capability a platform lacks is a
+  query the window asks, such as `clip_writer::available`, never a command that fails when
+  pressed.
 - Keep image processing out of `main.cpp`; it owns the window and nothing else. Per-frame wire
   logic belongs in `session.cpp`, which the engine and `evaluate` share.
 - Check `HRESULT` with `SUCCEEDED`/`FAILED`.

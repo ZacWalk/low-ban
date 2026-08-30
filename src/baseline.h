@@ -1,7 +1,8 @@
 // The H.264 baseline: Windows' own encoder and decoder at the same bitrate as the low-ban wire,
 // fed the same face boxes as a region of interest quantiser offset. It is a real serialized
 // wire - the picture shown is what the decoder made of the encoder's bytes - so the comparison
-// with low-ban is between what each receiver actually gets.
+// with low-ban is between what each receiver actually gets. Linux ships no H.264 codec, so there
+// the wire never opens (baseline-linux.cpp), as on a Windows machine without the encoder.
 #pragma once
 
 #include <cstdint>
@@ -66,7 +67,8 @@ private:
 // which no error code reports and no handler can recover from. The first call therefore runs a
 // short round trip in a child process - this executable with /probe-h264 - and later calls
 // reuse the answer. Ordinary failures, such as a missing transform, pass here and are reported
-// by the call that meets them; only a probe that crashes or hangs makes this false.
+// by the call that meets them; only a probe that crashes or hangs makes this false - and Linux,
+// which has no H.264 codec to probe.
 bool h264_safe_to_use(std::string& reason);
 
 // The child's side of that probe: one short round trip through both transforms. Returns the

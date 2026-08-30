@@ -1,4 +1,17 @@
 {
   "schema": 1,
-  "dependencies": {}
+  "dependencies": {
+    "libdesktop": {
+      "url": "https://github.com/ZacWalk/libdesktop.git",
+      "commit": "5b4ae616c4c611d202fce5c8e96f1897a50e21b4",
+      "method": "fetchcontent",
+      "sibling": "../libdesktop"
+    },
+    "libmug": {
+      "url": "https://github.com/ZacWalk/libmug.git",
+      "commit": "709a3f468cc5fde872e204f70bfd986de42a1629",
+      "method": "fetchcontent",
+      "sibling": "../libmug"
+    }
+  }
 }
