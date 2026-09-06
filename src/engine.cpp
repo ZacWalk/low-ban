@@ -87,14 +87,14 @@ engine::~engine()
 
 std::string engine::status() const
 {
-	std::lock_guard<std::mutex> guard(status_mutex);
+	std::scoped_lock guard(status_mutex);
 	return status_text;
 }
 
 void engine::set_status(std::string text)
 {
 	{
-		std::lock_guard<std::mutex> guard(status_mutex);
+		std::scoped_lock guard(status_mutex);
 		status_text = std::move(text);
 	}
 	generation_.fetch_add(1);
@@ -102,7 +102,7 @@ void engine::set_status(std::string text)
 
 std::shared_ptr<const render_state> engine::latest() const
 {
-	std::lock_guard<std::mutex> guard(output_mutex);
+	std::scoped_lock guard(output_mutex);
 	return output;
 }
 
@@ -116,13 +116,13 @@ void engine::start_replay(const std::filesystem::path& source, const int width, 
 {
 	begin([this, source, width, height](platform::worker_thread& self, platform::worker_thread* analysis)
 	{ replay_loop(self, analysis, source, width, height); });
-	std::lock_guard<std::mutex> guard(status_mutex);
+	std::scoped_lock guard(status_mutex);
 	replay_text = source.filename().string();
 }
 
 std::string engine::replay_name() const
 {
-	std::lock_guard<std::mutex> guard(status_mutex);
+	std::scoped_lock guard(status_mutex);
 	return replay_text;
 }
 
@@ -132,15 +132,15 @@ void engine::begin(const std::function<void(platform::worker_thread&, platform::
 	// showed and said goes with it.
 	stop();
 	{
-		std::lock_guard<std::mutex> guard(output_mutex);
+		std::scoped_lock guard(output_mutex);
 		output.reset();
 	}
 	{
-		std::lock_guard<std::mutex> guard(source_mutex);
+		std::scoped_lock guard(source_mutex);
 		source_frame.reset();
 	}
 	{
-		std::lock_guard<std::mutex> guard(status_mutex);
+		std::scoped_lock guard(status_mutex);
 		status_text.clear();
 		replay_text.clear();
 	}
@@ -258,7 +258,7 @@ void engine::capture_loop(platform::worker_thread& self, platform::worker_thread
 void engine::publish(std::shared_ptr<video_frame> frame, platform::worker_thread* const analysis)
 {
 	{
-		std::lock_guard<std::mutex> guard(source_mutex);
+		std::scoped_lock guard(source_mutex);
 		source_frame = std::move(frame);
 	}
 	if (analysis != nullptr) analysis->wake();
@@ -295,7 +295,11 @@ void engine::replay_loop(platform::worker_thread& self, platform::worker_thread*
 		clip_reader reader;
 		if (!reader.open(source, width, height, error))
 		{
-			set_status("cannot replay " + name + ": " + error);
+			std::string message = "cannot replay ";
+			message += name;
+			message += ": ";
+			message += error;
+			set_status(message);
 			return;
 		}
 		const auto started = std::chrono::steady_clock::now();
@@ -337,7 +341,7 @@ void engine::analysis_loop(platform::worker_thread& self)
 	{
 		std::shared_ptr<const video_frame> frame;
 		{
-			std::lock_guard<std::mutex> guard(source_mutex);
+			std::scoped_lock guard(source_mutex);
 			frame = source_frame;
 		}
 
@@ -368,7 +372,7 @@ void engine::analysis_loop(platform::worker_thread& self)
 		processed_fps_.store(rate.tick());
 
 		{
-			std::lock_guard<std::mutex> guard(output_mutex);
+			std::scoped_lock guard(output_mutex);
 			output = std::move(state);
 		}
 		generation_.fetch_add(1);

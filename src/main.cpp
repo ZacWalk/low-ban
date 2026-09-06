@@ -8,8 +8,8 @@
 //   /test         run the headless self test and exit with a non-zero code on failure
 //   /evaluate     score samples/*.png, samples/*.mp4 and samples/*.y4m offline and print CSV
 //   /probe-h264   one H.264 round trip, run as a child to find out whether it crashes
-//   -mcp          serve the window to an agent, camera off until camera_start or replay_start (libdesktop's
-//                 docs/agent.md)
+//   -mcp          serve the window to an agent, camera off until camera_start or replay_start (docs/mcp.md and
+//                 libdesktop's docs/mcp.md)
 #include "libdesktop/core/json_writer.h"
 #include "libdesktop/ui/shell.h"
 #include "libdesktop/ui/test_support.h"
@@ -286,12 +286,12 @@ namespace
 	}
 
 	// The application frame tick: a generation published since the last one repaints the frame.
-	void tick_presentation(const ui::frame_ptr& frame)
+	void tick_presentation(ui::frame& frame)
 	{
 		const uint64_t requested_generation = pipeline.generation();
 		if (queue_cached_repaint(requested_generation, painted_generation, cached_generation, [] { ensure_cache(); }))
 		{
-			frame->invalidate();
+			frame.invalidate();
 		}
 	}
 
@@ -558,15 +558,20 @@ namespace
 	public:
 		int texture_calls = 0;
 
-		explicit recording_draw_context(const core::recti clip) : ui::test::fake_draw_context(clip) {}
-
-		render::texture_ptr create_texture() override { return std::make_shared<recording_texture>(); }
-
-		void draw_texture(const render::texture_ptr& texture, const core::recti dst, const float alpha,
-		                  const render::texture_sampler sampler) override
+		explicit recording_draw_context(const core::recti clip) : ui::test::fake_draw_context(clip)
 		{
-			++texture_calls;
-			ui::test::fake_draw_context::draw_texture(texture, dst, alpha, sampler);
+			bind_resources(*this);
+			set_command_observer(this, &recording_draw_context::observe);
+		}
+
+		render::texture_ptr create_texture() { return std::make_shared<recording_texture>(); }
+
+	private:
+		static void observe(void* state, const render::draw_list& list, const size_t index)
+		{
+			auto& self = *static_cast<recording_draw_context*>(state);
+			self.record_base_command(list, index);
+			if (list.cmds[index].op == render::draw_op::texture_rect) ++self.texture_calls;
 		}
 	};
 
@@ -599,7 +604,7 @@ namespace
 	{
 		return std::any_of(draw.texts.begin(), draw.texts.end(),
 		                   [needle](const ui::test::fake_draw_context::text_draw& text)
-		{ return text.text.find(needle) != std::string::npos; });
+		{ return text.text.contains(needle); });
 	}
 
 	void gui_check(const bool condition, const char* description, int& failures)
@@ -718,9 +723,9 @@ namespace
 		painted_generation = UINT64_MAX;
 		cached_generation = pipeline.generation();
 		cache.reset();
-		const auto tick_frame = std::make_shared<recording_frame>();
+		recording_frame tick_frame;
 		tick_presentation(tick_frame);
-		gui_check(tick_frame->invalidates == 1 && cached_generation == pipeline.generation(),
+		gui_check(tick_frame.invalidates == 1 && cached_generation == pipeline.generation(),
 		          "the application frame tick caches a generation and invalidates the frame", failures);
 
 		set_recorded_cache(second_state);
@@ -802,13 +807,26 @@ namespace
 		command_mode _mode = command_mode::gui;
 		bool _pipeline_started = false;
 		std::vector<ui::command_ptr> _buttons;
-		ui::toolbar_ptr _button_bar;
+		// The toolbar the content holds, which is found by this id as it is used.
+		ui::element_id _button_bar = 0;
+
+		// The toolbar over the panes: null before the content is made and once it has gone.
+		ui::toolbar* button_bar() const
+		{
+			ui::toolbar* found = nullptr;
+			if (auto* const root = content())
+				ui::walk_tree(*root, {}, true, [this, &found](ui::element& e, core::pointi, bool, bool)
+				{
+					if (e.id() == _button_bar) found = static_cast<ui::toolbar*>(&e);
+				});
+			return found;
+		}
 
 		void refresh_buttons()
 		{
 			// The toolbar brings each button up to date through its update as it takes their state.
-			if (_button_bar) _button_bar->update_button_state(false, false);
-			if (const auto f = frame()) f->invalidate();
+			if (auto* const bar = button_bar()) bar->update_button_state(false, false);
+			frame().invalidate();
 		}
 
 		void start_camera()
@@ -816,14 +834,27 @@ namespace
 			if (_pipeline_started && pipeline.replay_name().empty()) return;
 			pipeline.start(video_width, video_height);
 			_pipeline_started = true;
-			if (const auto f = frame()) f->invalidate();
+			frame().invalidate();
 		}
 
 		void start_replay(const std::filesystem::path& source)
 		{
 			pipeline.start_replay(source, video_width, video_height);
 			_pipeline_started = true;
-			if (const auto f = frame()) f->invalidate();
+			frame().invalidate();
+		}
+
+		void stop_source()
+		{
+			if (_pipeline_started)
+			{
+				pipeline.stop();
+				_pipeline_started = false;
+			}
+			cache.reset();
+			cached_generation = 0;
+			painted_generation = 0;
+			frame().invalidate();
 		}
 
 		// What camera_start and replay_start answer with once the first picture is coded, or why there is none.
@@ -886,6 +917,198 @@ namespace
 				{ return first_picture("Replaying " + name, "The clip gave no picture in time"); });
 			};
 			agent()->add(std::move(replay), ui::agent_tier::capture, true);
+
+			{
+				core::mcp::tool stop_tool;
+				stop_tool.name = "source_stop";
+				stop_tool.title = "Stop camera or replay";
+				stop_tool.description =
+					"Stops the active camera or replay pipeline and returns the window to the camera-off state.";
+				stop_tool.input_schema = R"json({"type":"object","additionalProperties":false})json";
+				stop_tool.handler = [this](const core::mcp::call_ptr& call)
+				{
+					stop_source();
+					core::json::writer json;
+					json.object();
+					auto text = agent_view(json, 0);
+					json.end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				agent()->add(std::move(stop_tool), ui::agent_tier::read, true);
+			}
+
+			{
+				core::mcp::tool samples;
+				samples.name = "samples_list";
+				samples.title = "List sample clips and stills";
+				samples.description =
+					"Lists sample stills (.png, .jpg) and clips (.y4m, .mp4) in low-ban's samples/ folder that "
+					"replay_start and evaluate_samples can use.";
+				samples.input_schema = R"json({"type":"object","additionalProperties":false})json";
+				samples.annotations.read_only = true;
+				samples.annotations.idempotent = true;
+				samples.handler = [](const core::mcp::call_ptr& call)
+				{
+					const auto dir = samples_folder();
+					std::vector<std::filesystem::path> entries;
+					std::error_code ec;
+					if (std::filesystem::is_directory(dir, ec))
+					{
+						for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+						{
+							if (!entry.is_regular_file(ec)) continue;
+							const auto ext = core::to_lower(entry.path().extension().string());
+							if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".y4m" || ext == ".mp4")
+								entries.push_back(entry.path());
+						}
+					}
+					std::ranges::sort(entries);
+
+					core::json::writer json;
+					json.object().text("folder", dir.string()).key("samples").array();
+					std::string text = std::format("{} sample{} in {}:", entries.size(), entries.size() == 1 ? "" : "s",
+					                               dir.string());
+					for (const auto& p : entries)
+					{
+						const auto ext = core::to_lower(p.extension().string());
+						const std::string_view kind = (ext == ".y4m" || ext == ".mp4") ? "clip" : "still";
+						const auto bytes = std::filesystem::file_size(p, ec);
+						const auto name = p.filename().string();
+						json.object()
+							.text("name", name)
+							.text("path", p.string())
+							.text("kind", kind)
+							.integer("bytes", ec ? 0 : static_cast<int64_t>(bytes))
+							.end_object();
+						text += std::format("\n  {} ({}, {} bytes)", name, kind, ec ? 0u : bytes);
+					}
+					json.end_array().end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				agent()->add(std::move(samples), ui::agent_tier::read, false);
+			}
+
+			{
+				core::mcp::tool metrics;
+				metrics.name = "codec_metrics";
+				metrics.title = "Read detailed codec and face metrics";
+				metrics.description =
+					"Returns full metrics for the latest coded frame: source/processed FPS, detected face count, "
+					"confidence and bounding boxes, low-ban payload/geometry/link kbit/s, PSNR, face-weighted PSNR, "
+					"landmark error, packet type, updated blocks and background quantiser, and H.264 baseline "
+					"counterparts.";
+				metrics.input_schema = R"json({"type":"object","additionalProperties":false})json";
+				metrics.annotations.read_only = true;
+				metrics.handler = [this](const core::mcp::call_ptr& call)
+				{
+					const auto replay = pipeline.replay_name();
+					const auto source = !_pipeline_started ? "off" : replay.empty() ? "camera" : "replay";
+					core::json::writer json;
+					json.object()
+						.text("source", source)
+						.text("replaying", replay)
+						.boolean("face_priority", pipeline.show_faces())
+						.boolean("recording", pipeline.recording())
+						.number("source_fps", pipeline.source_fps())
+						.number("processed_fps", pipeline.processed_fps());
+
+					std::string text;
+					if (const auto state = pipeline.latest())
+					{
+						json.boolean("has_frame", true)
+							.integer("face_count", state->face_count)
+							.integer("confidence", state->confidence)
+							.key("faces")
+							.array();
+						for (const auto& f : state->faces)
+						{
+							json.object()
+								.integer("left", f.left)
+								.integer("top", f.top)
+								.integer("right", f.right)
+								.integer("bottom", f.bottom)
+								.end_object();
+						}
+						json.end_array();
+
+						const char* pkt = state->lowban_keyframe ? "startup_keyframe"
+						                  : state->lowban_warped ? "warped_face"
+						                                         : "delta";
+						const double bg_q = 4.0 * std::exp2(state->lowban_quality / 6.0);
+						json.key("lowban")
+							.object()
+							.number("payload_kbit_per_second", state->lowban.payload_kbit_per_second)
+							.number("geometry_kbit_per_second", state->lowban_geometry_kbit_per_second)
+							.number("link_kbit_per_second", state->lowban.link_kbit_per_second)
+							.number("psnr", state->lowban.quality.psnr)
+							.number("face_psnr", state->lowban.quality.weighted_psnr)
+							.boolean("expression_measured", state->lowban.expression_measured)
+							.number("landmark_error_percent", state->lowban.expression.overall * 100.0)
+							.text("packet_kind", pkt)
+							.integer("updated_blocks", state->lowban_updated_blocks)
+							.number("background_quantiser", bg_q)
+							.end_object();
+
+						const bool h264_ok = !state->baseline.picture.empty() || state->baseline_status.empty();
+						json.key("baseline")
+							.object()
+							.boolean("available", h264_ok)
+							.text("status", state->baseline_status)
+							.number("payload_kbit_per_second", state->baseline.payload_kbit_per_second)
+							.number("link_kbit_per_second", state->baseline.link_kbit_per_second)
+							.number("psnr", state->baseline.quality.psnr)
+							.number("face_psnr", state->baseline.quality.weighted_psnr)
+							.boolean("expression_measured", state->baseline.expression_measured)
+							.number("landmark_error_percent", state->baseline.expression.overall * 100.0)
+							.boolean("face_offset", state->baseline_face_offset)
+							.end_object();
+
+						text = std::format(
+							"{} ({} faces, {}%): low-ban {:.1f} kbit/s, PSNR {:.1f} dB, face {:.1f} dB, landmark {}; "
+							"H.264 {:.1f} kbit/s, PSNR {:.1f} dB, face {:.1f} dB, landmark {}",
+							source, state->face_count, state->confidence, state->lowban.payload_kbit_per_second,
+							state->lowban.quality.psnr, state->lowban.quality.weighted_psnr,
+							expression_text(state->lowban), state->baseline.payload_kbit_per_second,
+							state->baseline.quality.psnr, state->baseline.quality.weighted_psnr,
+							expression_text(state->baseline));
+					}
+					else
+					{
+						json.boolean("has_frame", false);
+						text = std::format("No frame coded yet ({}).",
+						                   _pipeline_started ? pipeline.status() : std::string(camera_off_status));
+					}
+					json.end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				agent()->add(std::move(metrics), ui::agent_tier::read, true);
+			}
+
+			{
+				core::mcp::tool eval_tool;
+				eval_tool.name = "evaluate_samples";
+				eval_tool.title = "Run offline codec evaluation";
+				eval_tool.description =
+					"Runs low-ban /evaluate in a child process to score all stills and clips in samples/ against "
+					"H.264 and returns the CSV metrics report.";
+				eval_tool.input_schema =
+					R"json({"type":"object","properties":{"wait_s":{"type":"number","minimum":0,"maximum":600,"description":"How long to wait before returning a job id (default 50)"}},"additionalProperties":false})json";
+				eval_tool.annotations.read_only = true;
+				eval_tool.handler = [this](const core::mcp::call_ptr& call)
+				{
+					agent()->run_child(call, "evaluate_samples", {"/evaluate"},
+					                   [](const int exit_code, const std::string& out, const ui::agent_job&)
+					{
+						core::json::writer json;
+						json.object().integer("exit_code", exit_code).text("csv", out).end_object();
+						return core::mcp::structured_result(out.empty()
+						                                        ? std::format("evaluate exited with code {}", exit_code)
+						                                        : out,
+						                                    json.str(), exit_code != 0);
+					});
+				};
+				agent()->add(std::move(eval_tool), ui::agent_tier::read, false);
+			}
 		}
 
 	public:
@@ -912,12 +1135,30 @@ namespace
 		core::mcp::server_info agent_info() override
 		{
 			return {.name = "low-ban",
-			        .version = {},
+			        .version = "1.0.0",
 			        .instructions =
-			            "low-ban codes a camera's picture at 20 kbit/s two ways, spending its bits on faces and as "
-			            "H.264 does, and shows the camera and both receivers side by side with their rates, quality "
-			            "and landmark error. A session starts with the camera off: camera_start films, and "
-			            "replay_start plays a clip or a picture in its place; both need -mcp-allow:capture."};
+			            "low-ban codes a camera or replay picture at 20 kbit/s two ways, spending its bits on faces "
+			            "and as H.264 does, and shows the source and both receivers side by side with rates, PSNR "
+			            "and landmark error. A session starts with the camera off: samples_list finds available "
+			            "clips/stills, replay_start plays one, camera_start films (both need -mcp-allow:capture), "
+			            "source_stop stops the pipeline, codec_metrics reads full quality/face metrics, "
+			            "command_run face_priority toggles face priority, and evaluate_samples runs offline CSV "
+			            "benchmarking."};
+		}
+
+		std::vector<std::pair<std::string, std::string>> agent_help() override
+		{
+			return {
+				{"overview",
+			     "Controlling and evaluating low-ban over MCP:\n"
+			     "- samples_list lists stills (.png/.jpg) and clips (.y4m/.mp4) in samples/.\n"
+			     "- replay_start plays a still or clip in place of the camera (requires capture).\n"
+			     "- camera_start films from the first camera (requires capture); source_stop stops either.\n"
+			     "- codec_metrics reads detailed payload/geometry/link bitrates, PSNR, face-weighted PSNR, "
+			     "landmark error, face bounding boxes and packet stats for both low-ban and H.264.\n"
+			     "- command_run face_priority toggles face weighting (ablation); record_clip requires write.\n"
+			     "- evaluate_samples runs /evaluate offline over samples/ and returns CSV comparison output."},
+			};
 		}
 
 		// What the panes show, for ui_state: the source, and what the last coded picture measured, which moves with
@@ -995,21 +1236,22 @@ namespace
 		ui::element_ptr make_content() override
 		{
 			_buttons = make_buttons([this] { refresh_buttons(); });
-			_button_bar = make_button_bar(_buttons);
+			auto toolbar = make_button_bar(_buttons);
+			_button_bar = toolbar->id();
 
-			auto bar = std::make_shared<ui::elements>();
+			auto bar = std::make_unique<ui::elements>();
 			bar->padding(button_bar_padding_96, button_bar_padding_96);
 			bar->flex_container.direction = ui::flex_direction::row;
 			bar->flex_container.wrap = ui::flex_wrap::no_wrap;
-			bar->add(_button_bar);
+			bar->add(std::move(toolbar));
 
-			auto content = std::make_shared<ui::elements>();
+			auto content = std::make_unique<ui::elements>();
 			content->padding(0);
 			content->flex_container.direction = ui::flex_direction::column;
 			content->flex_container.wrap = ui::flex_wrap::no_wrap;
 			content->flex_container.align_items = ui::flex_align::stretch;
-			content->add(bar);
-			content->add(std::make_shared<ui::canvas_element>([this](render::draw_context& dc, const core::recti bounds)
+			content->add(std::move(bar));
+			content->add(std::make_unique<ui::canvas_element>([this](render::draw_context& dc, const core::recti bounds)
 			{ draw_frame(dc, bounds, _pipeline_started ? pipeline.status() : std::string(camera_off_status)); }));
 			return content;
 		}
@@ -1024,7 +1266,8 @@ namespace
 
 		void frame_tick() override
 		{
-			if (sync_buttons(_buttons) && _button_bar) _button_bar->update_button_state(false, false);
+			if (sync_buttons(_buttons))
+				if (auto* const bar = button_bar()) bar->update_button_state(false, false);
 			tick_presentation(frame());
 		}
 
@@ -1053,6 +1296,6 @@ int main(int argc, char** argv)
 		if (core::icmp(std::string_view(argv[i]), "/probe-h264") == 0)
 			return run_on_mta([] { return run_h264_probe(); });
 	}
-	auto app = std::make_shared<low_ban_app>();
+	low_ban_app app;
 	return platform::run(app, argc, argv);
 }

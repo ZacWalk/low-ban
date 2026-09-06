@@ -216,7 +216,7 @@ bool y4m_stream::open(const std::filesystem::path& path, const int width, const 
 	}
 
 	std::string header;
-	if (!read_line(file, header) || header.rfind("YUV4MPEG2 ", 0) != 0)
+	if (!read_line(file, header) || !header.starts_with("YUV4MPEG2 "))
 	{
 		error = "the clip is not a YUV4MPEG2 stream";
 		return false;
@@ -240,7 +240,7 @@ bool y4m_stream::open(const std::filesystem::path& path, const int width, const 
 				rate = std::strtol(value, &colon, 10);
 				scale = colon != nullptr && *colon == ':' ? std::strtol(colon + 1, nullptr, 10) : 0;
 			}
-			else if (field[0] == 'C') four_two_zero = field.rfind("C420", 0) == 0;
+			else if (field[0] == 'C') four_two_zero = field.starts_with("C420");
 		}
 		start = end + 1;
 	}
@@ -262,7 +262,7 @@ bool y4m_stream::read(video_frame& frame, double& seconds, std::string& error)
 {
 	std::string marker;
 	if (!read_line(file, marker)) return false;
-	if (marker.rfind("FRAME", 0) != 0)
+	if (!marker.starts_with("FRAME"))
 	{
 		error = "a frame of the clip has no FRAME marker";
 		return false;

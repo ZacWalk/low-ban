@@ -6,8 +6,11 @@ project(low-ban LANGUAGES CXX VERSION 1.0.0)
 if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "low-ban on Windows requires MSVC; no other toolchain is supported.")
 endif()
-if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "low-ban builds on Windows and Linux only.")
+if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT APPLE)
+    message(FATAL_ERROR "low-ban builds on Windows, Linux, and macOS.")
+endif()
+if(APPLE)
+    enable_language(OBJCXX)
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "low-ban is 64-bit only; configure with an x64 toolchain.")
@@ -15,6 +18,12 @@ endif()
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    foreach(_lang IN ITEMS C CXX)
+        if(DEFINED CMAKE_${_lang}_FLAGS_RELWITHDEBINFO)
+            string(REGEX REPLACE "(^| )/Ob1( |$)" "\\1/Ob2\\2"
+                CMAKE_${_lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${_lang}_FLAGS_RELWITHDEBINFO}")
+        endif()
+    endforeach()
 else()
     # A Debug build checks what MSVC's Debug library checks - an index past the end, a clamp whose bounds have
     # crossed - with libstdc++'s assertions, in libdesktop and libmug as in low-ban.
@@ -28,7 +37,7 @@ endif()
 set(LIBMUG_RECOGNITION OFF)
 option(DD_SIBLINGS "Build a dependency from the sibling checkout its declaration names, where one exists" ON)
 include(FetchContent)
-include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
 dd_load_dependencies("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
 
 set(low_ban_sources
@@ -51,6 +60,9 @@ set(low_ban_sources
 # the baseline nor clip recording. Stills are libdesktop's on both.
 if(WIN32)
     list(APPEND low_ban_sources src/baseline.cpp src/capture-windows.cpp)
+elseif(APPLE)
+    list(APPEND low_ban_sources src/baseline-linux.cpp src/capture-macos.mm)
+    set_source_files_properties(src/capture-macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
     list(APPEND low_ban_sources src/baseline-linux.cpp src/capture-linux.cpp)
 endif()
@@ -76,15 +88,23 @@ target_sources(low-ban PRIVATE
     src/warp.h
 )
 
-target_compile_features(low-ban PRIVATE cxx_std_20)
+target_compile_features(low-ban PRIVATE cxx_std_23)
 target_include_directories(low-ban PRIVATE src)
 if(MSVC)
     target_compile_definitions(low-ban PRIVATE WIN32 _WINDOWS NOMINMAX UNICODE _UNICODE)
-    target_compile_options(low-ban PRIVATE /W4 /MP /permissive-)
+    target_compile_options(low-ban PRIVATE /W4 /EHsc /MP /permissive-)
 else()
     target_compile_options(low-ban PRIVATE -Wall -Wextra)
 endif()
 target_link_libraries(low-ban PRIVATE libdesktop::ui libmug::libmug)
+if(APPLE)
+    target_link_libraries(low-ban PRIVATE
+        "-framework AVFoundation"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework Foundation"
+    )
+endif()
 
 set_target_properties(low-ban PROPERTIES
     DEBUG_POSTFIX d
@@ -96,7 +116,7 @@ set_target_properties(low-ban PROPERTIES
 include(CTest)
 if(BUILD_TESTING)
     add_executable(low_ban_tests tests/smoke.cpp)
-    target_compile_features(low_ban_tests PRIVATE cxx_std_17)
+    target_compile_features(low_ban_tests PRIVATE cxx_std_23)
     if(MSVC)
         target_compile_options(low_ban_tests PRIVATE /W4)
     else()
@@ -113,15 +133,28 @@ if(BUILD_TESTING)
         set_tests_properties(low_ban_selftest PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
     endif()
 
-    # The app's agent session (libdesktop's docs/agent.md), driven as an agent drives it with its window out of sight.
+    # The app's agent session (docs/mcp.md and libdesktop's docs/mcp.md), driven as an agent drives it with its window out of sight.
     # A session leaves the camera off until camera_start, so the test films no one.
     libdesktop_add_agent_test(low-ban NAME low_ban_agent LABELS "low-ban;headless")
-    if(TEST low_ban_agent AND NOT WIN32)
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME low_ban_mcp
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_mcp_session.py"
+                    "${libdesktop_SOURCE_DIR}/tools" "$<TARGET_FILE:low-ban>")
+        set_tests_properties(low_ban_mcp PROPERTIES LABELS "low-ban;headless" TIMEOUT 120)
+    endif()
+    if(NOT WIN32)
         # Folders of its own keep the settings a session saves from the user's.
         set(home "${CMAKE_CURRENT_BINARY_DIR}/agent-home")
         file(MAKE_DIRECTORY "${home}/config" "${home}/data" "${home}/cache")
-        set_property(TEST low_ban_agent APPEND PROPERTY ENVIRONMENT
-            "XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
+        if(TEST low_ban_agent)
+            set_property(TEST low_ban_agent APPEND PROPERTY ENVIRONMENT
+                "XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
+        endif()
+        if(TEST low_ban_mcp)
+            set_tests_properties(low_ban_mcp PROPERTIES ENVIRONMENT
+                "SDL_VIDEODRIVER=offscreen;XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
+        endif()
     endif()
 
     # The application manifest is Windows'.

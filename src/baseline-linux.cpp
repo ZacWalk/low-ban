@@ -5,7 +5,11 @@
 
 namespace
 {
+#ifdef __APPLE__
+	constexpr const char* unavailable = "macOS H.264 baseline is not wired yet";
+#else
 	constexpr const char* unavailable = "Linux has no system H.264 codec";
+#endif
 }
 
 struct h264_wire::impl

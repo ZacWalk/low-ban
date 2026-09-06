@@ -77,8 +77,8 @@ std::vector<detected_face> face_detector::detect(const image_u8& luma)
 
 	if (found.faces.size() > max_faces)
 	{
-		std::stable_sort(found.faces.begin(), found.faces.end(),
-		                 [](const libmug::face& a, const libmug::face& b) { return a.confidence > b.confidence; });
+		std::ranges::stable_sort(found.faces, [](const libmug::face& a, const libmug::face& b)
+		{ return a.confidence > b.confidence; });
 		found.faces.resize(max_faces);
 		libmug::order_faces(found.faces);
 	}

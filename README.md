@@ -26,28 +26,30 @@ list the rest. The panes are 640x480, a pixel to a pixel in a window at least
 Record clip, where the system has an H.264 encoder and while a camera films, and
 Face priority, which switches face detection off to show what it buys.
 
-`low-ban-64 -mcp` serves the window, out of sight, to an agent or a test over MCP
-([libdesktop's agent mode](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md)).
-A session leaves the camera off: its `camera_start` tool films, and `replay_start`
-plays a clip or a picture in the camera's place; both need `-mcp-allow:capture`.
+`low-ban-64 -mcp` serves the window, out of sight, over MCP
+([docs/mcp.md](docs/mcp.md) and
+[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md)).
+A session leaves the camera off: `camera_start` films, `replay_start` plays a
+clip or picture (both need `-mcp-allow:capture`), `source_stop` stops playback,
+and `samples_list`, `codec_metrics` and `evaluate_samples` inspect samples and
+quality metrics.
 
 ## Building
 
-x64 Windows or Linux, with Python 3, which [libmug](https://github.com/ZacWalk/libmug)
+Windows (x64), Linux (x64) or macOS, with Python 3, which [libmug](https://github.com/ZacWalk/libmug)
 runs as it builds to convert the face detector's weights. libdesktop and libmug
 build at the revisions pinned in `cmake/dd-dependencies.json`, or from sibling
 `../libdesktop` and `../libmug` checkouts.
 
 ### Windows
 
-Visual Studio with the Desktop C++ workload; the vendored
-[dd](https://github.com/ZacWalk/dd) finds it and the CMake and Ninja it ships.
+Visual Studio with the Desktop C++ workload; `dd.ps1` finds it and the CMake and Ninja it ships.
 
 ```powershell
-.\dd.ps1 build                 # both configurations
-.\dd.ps1 test --label low-ban  # headless checks, no camera needed (--label headless: the same)
-.\dd.ps1 run                   # build Release, then wait for the app to exit
-.\dd.ps1 evaluate --yes        # score samples offline against H.264, after a Release build
+.\dd.ps1 build             # both configurations
+.\dd.ps1 test -L low-ban   # headless checks, no camera needed (-L headless: the same)
+.\dd.ps1 run               # build Release, then wait for the app to exit
+.\dd.ps1 evaluate          # build Release and score samples offline against H.264
 ```
 
 The checks are the self test (`/test`) in both configurations, which prints its
@@ -57,19 +59,20 @@ libdesktop's smoke test of the agent session, which never starts the camera.
 building (`release` for Release). Run the self test directly with its output
 piped: `& .\exe\low-ban-64.exe /test 2>&1 | Out-Host; $LASTEXITCODE`.
 
-### Linux
+### Linux and macOS
 
-GCC 13, CMake 3.21 or later, Ninja and the development packages libdesktop's
-Linux backend builds against ([its README](https://github.com/ZacWalk/libdesktop#building-and-testing));
-the camera's `<linux/videodev2.h>` comes with the kernel headers. dd builds no GUI
-targets on Linux yet, so the presets build into `build/linux-debug` and
-`build/linux-release`, linking `exe/low-ban-64d` and `exe/low-ban-64`:
+Linux (GCC 13, CMake 3.21+, Ninja and the development packages libdesktop's
+Linux backend builds against — [its README](https://github.com/ZacWalk/libdesktop#building-and-testing);
+`<linux/videodev2.h>` comes with the kernel headers) and macOS (Xcode Command
+Line Tools, CMake and Ninja, using AVFoundation for camera capture) build with
+`./dd` or CMake's presets (`linux-debug`, `linux-release`, `macos-debug`,
+`macos-release`), linking `exe/low-ban-64d` and `exe/low-ban-64`:
 
 ```bash
-cmake --preset linux-debug && cmake --build --preset linux-debug
-ctest --preset linux-debug -L low-ban       # headless checks, no camera or display needed
-./exe/low-ban-64d                           # start the app
-./exe/low-ban-64 /evaluate                  # after a linux-release build; or pwsh ./dd.ps1 evaluate --yes
+./dd build                                  # or cmake --preset linux-debug / macos-debug
+./dd test -L low-ban                        # headless checks, no camera or display needed
+./dd run                                    # start the app
+./dd evaluate                               # build Release and score samples offline
 ```
 
 Linux ships no H.264 codec, and low-ban uses only the system's: the H.264 pane
@@ -90,13 +93,14 @@ recordings show whoever made them, and the sequences are hundreds of megabytes.
 `tools/learn_expression_prior.py` relearns the expression prior into
 `src/expression-prior.cpp`; it needs `tools/requirements.txt` in a virtual
 environment and downloads its data on first use. `python tools\generate_icon.py`
-regenerates `src\app.ico` (nine sizes) and `src\app-icon.bmp`, Linux's
-128-pixel window icon; `--check` verifies without writing, and
-`--output tmp\icon-128.png --size 128` exports another size. It needs only
-Python 3.9+ and the vendored `tools\iconlib.py`.
+regenerates `src\app.ico` (nine sizes), `src\app-icon.icns` (macOS), and
+`src\app-icon.bmp`, Linux's 128-pixel window icon; `--check` verifies without
+writing, and `--output tmp\icon-128.png --size 128` exports another size. It
+needs only Python 3.9+ and the vendored `tools\iconlib.py`.
 
 ## Documentation
 
+- [docs/mcp.md](docs/mcp.md) — registering and driving low-ban as an MCP server
 - [docs/design.md](docs/design.md) — architecture, algorithms, wire and model
   file formats, measured rates and known limitations
 - [AGENTS.md](AGENTS.md) — rules for contributors and coding agents

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 
 #include <emmintrin.h>
 
@@ -148,7 +149,7 @@ namespace
 
 		transform_tables()
 		{
-			constexpr double pi = 3.14159265358979323846;
+			constexpr double pi = std::numbers::pi;
 			for (int frequency = 0; frequency < block; ++frequency)
 			{
 				const double scale = std::sqrt((frequency == 0 ? 1.0 : 2.0) / block);
@@ -698,7 +699,7 @@ namespace
 				else out.levels[position] = static_cast<int16_t>(level);
 			}
 
-		out.coded = std::any_of(std::begin(out.levels), std::end(out.levels), [](const int16_t l) { return l != 0; });
+		out.coded = std::ranges::any_of(out.levels, [](const int16_t l) { return l != 0; });
 		out.bits = out.coded ? bits : 0.0;
 	}
 
@@ -1129,8 +1130,8 @@ namespace
 				moved_x.push_back(after[i].x - before[i].x);
 				moved_y.push_back(after[i].y - before[i].y);
 			}
-			const bool moved = std::any_of(moved_x.begin(), moved_x.end(), [](const int d) { return d != 0; }) ||
-			                   std::any_of(moved_y.begin(), moved_y.end(), [](const int d) { return d != 0; });
+			const bool moved = std::ranges::any_of(moved_x, [](const int d) { return d != 0; }) ||
+			                   std::ranges::any_of(moved_y, [](const int d) { return d != 0; });
 			out.encode(models.face_moved, moved ? 1 : 0);
 			if (!moved) continue;
 			const point_i shift{median(moved_x), median(moved_y)};
@@ -1976,8 +1977,7 @@ namespace
 	                    packet_state& state)
 	{
 		state.reset(grid);
-		const bool any_record = std::any_of(chosen.begin(), chosen.end(),
-		                                    [](const mb_record* entry) { return entry != nullptr; });
+		const bool any_record = std::ranges::any_of(chosen, [](const mb_record* entry) { return entry != nullptr; });
 		out.encode(models.records, any_record ? 1 : 0);
 		if (!any_record) return;
 
@@ -2234,7 +2234,7 @@ void deblock_intra(image_u8& picture, const std::vector<uint8_t>& steps)
 	if (picture.empty() || steps.size() != static_cast<size_t>(grid.blocks())) return;
 	packet_state state;
 	state.reset(grid);
-	std::fill(state.macroblocks.begin(), state.macroblocks.end(), mb_intra);
+	std::ranges::fill(state.macroblocks, mb_intra);
 	loop_filter(picture, grid, state, steps);
 }
 
@@ -2243,6 +2243,28 @@ void lowban_wire::reset()
 	encoder = {};
 	decoder = {};
 	encoder_age.clear();
+}
+
+static bool warp_improves_prediction(const image_u8& source, const image_u8& prev_picture, const image_u8& warped,
+                                     const block_grid& grid)
+{
+	double still_error = 0.0;
+	double warped_error = 0.0;
+	uint8_t samples[block_area];
+	uint8_t held[block_area];
+	uint8_t moved[block_area];
+	for (int index = 0; index < grid.blocks(); ++index)
+	{
+		const int block_x = index % grid.cols * block;
+		const int block_y = index / grid.cols * block;
+		read_block(prev_picture, block_x, block_y, held);
+		read_block(warped, block_x, block_y, moved);
+		if (std::equal(std::begin(held), std::end(held), std::begin(moved))) continue;
+		read_block(source, block_x, block_y, samples);
+		still_error += squared_error(samples, held);
+		warped_error += squared_error(samples, moved);
+	}
+	return warped_error < still_error;
 }
 
 lowban_packet lowban_wire::encode(const image_u8& source, const image_u8* importance, const face_geometry& faces_in,
@@ -2292,23 +2314,7 @@ lowban_packet lowban_wire::encode(const image_u8& source, const image_u8* import
 		if (geometry && same_layout(encoder.geometry, faces) &&
 		    warp_faces(encoder.picture, encoder.geometry, faces, warped))
 		{
-			double still_error = 0.0;
-			double warped_error = 0.0;
-			uint8_t samples[block_area];
-			uint8_t held[block_area];
-			uint8_t moved[block_area];
-			for (int index = 0; index < grid.blocks(); ++index)
-			{
-				const int block_x = index % grid.cols * block;
-				const int block_y = index / grid.cols * block;
-				read_block(encoder.picture, block_x, block_y, held);
-				read_block(warped, block_x, block_y, moved);
-				if (std::equal(std::begin(held), std::end(held), std::begin(moved))) continue;
-				read_block(source, block_x, block_y, samples);
-				still_error += squared_error(samples, held);
-				warped_error += squared_error(samples, moved);
-			}
-			warp = warped_error < still_error;
+			warp = warp_improves_prediction(source, encoder.picture, warped, grid);
 		}
 		const image_u8& base = warp ? warped : encoder.picture;
 		const half_pel_planes planes(base);
@@ -2322,7 +2328,7 @@ lowban_packet lowban_wire::encode(const image_u8& source, const image_u8* import
 		}
 
 		std::vector<mb_record> candidates = find_candidates(source, planes, grid, weights, *models, encoder_age);
-		std::sort(candidates.begin(), candidates.end(), [](const mb_record& a, const mb_record& b)
+		std::ranges::sort(candidates, [](const mb_record& a, const mb_record& b)
 		{
 			if (a.urgent != b.urgent) return a.urgent;
 			return a.priority != b.priority ? a.priority > b.priority : a.index < b.index;
@@ -2352,7 +2358,7 @@ lowban_packet lowban_wire::encode(const image_u8& source, const image_u8* import
 		bool any_record = false;
 		for (;;)
 		{
-			std::fill(chosen.begin(), chosen.end(), nullptr);
+			std::ranges::fill(chosen, nullptr);
 			any_record = false;
 			for (size_t i = 0; i < candidates.size(); ++i)
 				if (selected[i])
@@ -2382,7 +2388,7 @@ lowban_packet lowban_wire::encode(const image_u8& source, const image_u8* import
 			if (selected[i]) age = 0;
 			else if (age < 0xffff) ++age;
 		}
-		packet.limited = std::find(selected.begin(), selected.end(), false) != selected.end();
+		packet.limited = std::ranges::find(selected, false) != selected.end();
 
 		// A packet with neither landmarks nor records is never sent, and commits nothing.
 		if (!geometry && !any_record) return packet;

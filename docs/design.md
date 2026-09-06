@@ -6,7 +6,7 @@ landmarks - and an H.264 baseline given the same bitrate and the same face boxes
 is that non-verbal communication survives extreme compression if scarce bits are concentrated
 around expression-bearing regions and the face's motion travels as landmarks rather than pixels.
 
-The presentation is C++20 on libdesktop's `core`, `platform`, `render` and `ui` libraries: a
+The presentation is C++23 on libdesktop's `core`, `platform`, `render` and `ui` libraries: a
 `ui::shell` whose native-caption frame holds a row of toolbar buttons over a canvas element
 that paints through `render::draw_context`. On Windows, camera capture, clip recording and the
 H.264 baseline use Media Foundation - its source reader, sink writer and in-box H.264 encoder
@@ -42,7 +42,7 @@ src/
 samples/          stills, and clips used by `dd.ps1 evaluate` (git-ignored)
 tests/            the embedded-manifest check and a trivial CTest executable
 tools/            the expression prior's learning tool and the icon's generator
-dd.psd1           dd settings, and the `evaluate` command (cmake/project-command.ps1)
+dd.ps1 / dd       thin build wrappers (includes the `evaluate` command)
 ```
 
 Dependency direction is strictly one way: `main` depends on `engine`, `engine` on `session`
@@ -112,7 +112,8 @@ fits. The shell scales sizes with the display, as it does the buttons, but the p
 physical, so they are divided by that scale first. The shell reopens the window where it was
 closed, or centred, and closes it through the app lifecycle.
 
-An agent session (`-mcp`, [libdesktop's agent mode](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md))
+An agent session (`-mcp`, [docs/mcp.md](mcp.md) and
+[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md))
 makes the same window out of sight, drawn by the software renderer, and leaves the camera off -
 the status line says so. Two tools of low-ban's own, each needing the session's `capture` tier,
 give it pictures: `camera_start` starts the pipeline as the window does at once outside a session,
@@ -693,7 +694,7 @@ payload; the link estimate adds headers and audio.
 
 ## Self test
 
-`/test` runs without a camera or a window; `.\dd.ps1 test --label low-ban` runs it in both
+`/test` runs without a camera or a window; `.\dd.ps1 test -L low-ban` runs it in both
 configurations, as do the Linux presets, and on Windows CTest adds a check that the
 executable embeds its application manifest.
 It covers image operations including the bicubic enlargement, YUY2 and NV12 conversion
