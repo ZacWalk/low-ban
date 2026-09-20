@@ -190,6 +190,39 @@ static bool size_frame(lb_frame* frame, int32_t width, int32_t height)
 	       lb_plane_resize(&frame->cr, width / 2, height);
 }
 
+/* One source picture as planes of any even size: luma, and chroma of half width with chroma_rows rows, each plane at
+   its own stride. A camera's frame has chroma_rows equal to its height; a YUV4MPEG2 stream's is half of it. */
+typedef struct source_planes
+{
+	const uint8_t* luma;
+	const uint8_t* cb;
+	const uint8_t* cr;
+	int32_t width;
+	int32_t height;
+	int32_t chroma_rows;
+	int32_t luma_stride;
+	int32_t chroma_stride;
+} source_planes;
+
+/* The one path every source takes into a frame: a still is the whole picture, and every camera or clip its middle at
+   the capture's shape, as a camera of that shape would frame it. The result is scaled to width x height. */
+static bool scale_source(const source_planes* src, bool whole, int32_t width, int32_t height, lb_frame* frame)
+{
+	const frame_crop crop = whole ? (frame_crop){0, 0, src->width, src->height}
+	                              : centre_crop(src->width, src->height, width, height);
+	const int32_t chroma_top = (int32_t)((int64_t)crop.top * src->chroma_rows / src->height);
+	const int32_t chroma_height = (int32_t)((int64_t)crop.height * src->chroma_rows / src->height);
+	if (!size_frame(frame, width, height))
+	{
+		return false;
+	}
+	return resample_plane(src->luma, src->luma_stride, crop.left, crop.top, crop.width, crop.height, &frame->luma) &&
+	       resample_plane(src->cb, src->chroma_stride, crop.left / 2, chroma_top, crop.width / 2, chroma_height,
+	                      &frame->cb) &&
+	       resample_plane(src->cr, src->chroma_stride, crop.left / 2, chroma_top, crop.width / 2, chroma_height,
+	                      &frame->cr);
+}
+
 /* Top-down BGRA pixels at the frame's size as the planes the camera delivers: BT.601 at video range, chroma half
    width. width must be even. */
 static bool frame_from_bgra(const uint8_t* pixels, size_t stride, int32_t width, int32_t height, lb_frame* frame)
@@ -239,13 +272,21 @@ typedef struct mta_call
 static void mta_thread(void* ctx)
 {
 	mta_call* call = ctx;
-	if (!lb_media_thread_enter())
+	bool entered = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (lb_media_thread_enter(&entered, &error) != DD_OK)
 	{
-		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr("could not initialise the console MTA\n"), NULL);
+		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr("could not initialise the console MTA: "), NULL);
+		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr(error.text), NULL);
+		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr("\n"), NULL);
 		return;
 	}
 	call->result = call->fn(call->ctx);
-	lb_media_thread_leave();
+	if (entered)
+	{
+		lb_media_thread_leave();
+	}
 }
 
 /* A plain thread rather than a pool's: it makes one call and is joined at once, with nothing to stop, wait for or
@@ -266,11 +307,12 @@ int lb_run_on_mta(lb_media_fn fn, void* ctx)
 	return call.result;
 }
 
-bool lb_is_y4m(dd_string path)
+/* Whether path ends in extension, which begins with its dot, ignoring case as Windows' file system does. The extension is
+   what follows the name's last dot, so the extension alone is a name without one. */
+static bool has_extension(dd_string path, const char* extension)
 {
-	static const char wanted[] = ".y4m";
-	const size_t n = sizeof wanted - 1;
-	if (path.len < n)
+	const size_t n = strlen(extension);
+	if (path.len <= n)
 	{
 		return false;
 	}
@@ -278,27 +320,36 @@ bool lb_is_y4m(dd_string path)
 	{
 		const uint8_t c = path.p[path.len - n + i];
 		const uint8_t lower = c >= 'A' && c <= 'Z' ? (uint8_t)(c - 'A' + 'a') : c;
-		if (lower != (uint8_t)wanted[i])
+		if (lower != (uint8_t)extension[i])
 		{
 			return false;
 		}
 	}
-	/* The extension is what follows the name's last dot, so ".y4m" alone is a name without one. */
-	return path.len > n && path.p[path.len - n - 1] != '/' && path.p[path.len - n - 1] != '\\';
+	return path.p[path.len - n - 1] != '/' && path.p[path.len - n - 1] != '\\';
 }
 
-/* Reads exactly out.len bytes at offset, or fewer at the end of the file. */
+bool lb_is_y4m(dd_string path)
+{
+	return has_extension(path, ".y4m");
+}
+
+bool lb_is_mp4(dd_string path)
+{
+	return has_extension(path, ".mp4");
+}
+
+/* Reads exactly out.len bytes at offset, or fewer at the end of the file. A read that fails is DD_IO. */
 static dd_status read_fully(const sys_file* file, uint64_t offset, dd_slice_u8 out, size_t* done, dd_error* error)
 {
 	size_t total = 0;
 	while (total < out.len)
 	{
 		size_t got = 0;
-		const dd_status status = sys_file_read_at(file, offset + total,
-		                                          dd_slice_u8_make(out.p + total, out.len - total), &got, error);
-		if (status != DD_OK)
+		if (sys_file_read_at(file, offset + total, dd_slice_u8_make(out.p + total, out.len - total), &got, NULL) !=
+		    DD_OK)
 		{
-			return status;
+			*done = total;
+			return dd_fail(error, DD_IO, dd_string_cstr("the clip could not be read"));
 		}
 		if (got == 0)
 		{
@@ -310,18 +361,20 @@ static dd_status read_fully(const sys_file* file, uint64_t offset, dd_slice_u8 o
 	return DD_OK;
 }
 
-/* The next line, without its line feed, of at most longest_line bytes; false at the end of the file or for a line
-   longer. */
-static bool read_line(lb_y4m_stream* stream, char* line, size_t* len)
+/* The next line, without its line feed, of at most longest_line bytes. *got is false at the end of the file. A line
+   longer than that is DD_MALFORMED, and a read that fails is DD_IO: neither is the end of the clip. */
+static dd_status read_line(lb_y4m_stream* stream, char* line, size_t* len, bool* got, dd_error* error)
 {
 	uint8_t chunk[longest_line + 1];
-	size_t got = 0;
-	if (read_fully(&stream->file, stream->offset, dd_slice_u8_make(chunk, sizeof chunk), &got, NULL) != DD_OK ||
-	    got == 0)
+	size_t n = 0;
+	*got = false;
+	const dd_status status = read_fully(&stream->file, stream->offset, dd_slice_u8_make(chunk, sizeof chunk), &n,
+	                                    error);
+	if (status != DD_OK || n == 0)
 	{
-		return false;
+		return status;
 	}
-	for (size_t i = 0; i < got; ++i)
+	for (size_t i = 0; i < n; ++i)
 	{
 		if (chunk[i] == '\n')
 		{
@@ -329,18 +382,20 @@ static bool read_line(lb_y4m_stream* stream, char* line, size_t* len)
 			line[i] = '\0';
 			*len = i;
 			stream->offset += i + 1;
-			return true;
+			*got = true;
+			return DD_OK;
 		}
 	}
-	if (got > longest_line)
+	if (n > longest_line)
 	{
-		return false;
+		return dd_fail(error, DD_MALFORMED, dd_string_cstr("a line of the clip is longer than 1024 bytes"));
 	}
-	memcpy(line, chunk, got);
-	line[got] = '\0';
-	*len = got;
-	stream->offset += got;
-	return true;
+	memcpy(line, chunk, n);
+	line[n] = '\0';
+	*len = n;
+	stream->offset += n;
+	*got = true;
+	return DD_OK;
 }
 
 /* A decimal number as strtol reads one - leading spaces, a sign, digits - held to the range of int32_t, with
@@ -403,10 +458,13 @@ dd_status lb_y4m_open(lb_y4m_stream* stream, dd_string path, int32_t width, int3
 	{
 		return dd_fail(error, DD_NOT_FOUND, dd_string_cstr("could not open the clip"));
 	}
-	if (!read_line(stream, header, &header_len) || !starts_with(header, header_len, "YUV4MPEG2 "))
+	bool got = false;
+	dd_status status = read_line(stream, header, &header_len, &got, error);
+	if (status != DD_OK || !got || !starts_with(header, header_len, "YUV4MPEG2 "))
 	{
 		lb_y4m_close(stream);
-		return dd_fail(error, DD_MALFORMED, dd_string_cstr("the clip is not a YUV4MPEG2 stream"));
+		return status != DD_OK ? status
+		                       : dd_fail(error, DD_MALFORMED, dd_string_cstr("the clip is not a YUV4MPEG2 stream"));
 	}
 	for (size_t start = 10; start < header_len;)
 	{
@@ -477,38 +535,42 @@ dd_status lb_y4m_read(lb_y4m_stream* stream, lb_frame* frame, double* seconds, b
 	char marker[longest_line + 1];
 	size_t marker_len = 0;
 	size_t got = 0;
+	bool line = false;
 	*ended = false;
-	if (!read_line(stream, marker, &marker_len))
+	dd_status status = read_line(stream, marker, &marker_len, &line, error);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	if (!line)
 	{
 		*ended = true;
 		return DD_OK;
 	}
-	if (!starts_with(marker, marker_len, "FRAME"))
+	/* FRAME, optionally with parameters after a space: FRAMED is no frame marker. */
+	if (!starts_with(marker, marker_len, "FRAME") || (marker_len > 5 && marker[5] != ' '))
 	{
 		return dd_fail(error, DD_MALFORMED, dd_string_cstr("a frame of the clip has no FRAME marker"));
 	}
-	if (read_fully(&stream->file, stream->offset, dd_slice_u8_make(stream->buffer.p, stream->buffer.len), &got, NULL) !=
-	        DD_OK ||
-	    got != stream->buffer.len)
+	status = read_fully(&stream->file, stream->offset, dd_slice_u8_make(stream->buffer.p, stream->buffer.len), &got,
+	                    error);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	if (got != stream->buffer.len)
 	{
 		return dd_fail(error, DD_TRUNCATED, dd_string_cstr("the clip's last frame is cut short"));
 	}
 	stream->offset += got;
 
-	/* The middle of the frame at the capture's shape, as a camera of that shape would frame it. */
 	const int32_t sw = stream->source_width;
 	const int32_t sh = stream->source_height;
-	const int32_t tw = stream->target_width;
-	const int32_t th = stream->target_height;
-	const frame_crop crop = centre_crop(sw, sh, tw, th);
-
 	const uint8_t* luma = stream->buffer.p;
 	const uint8_t* cb = luma + (size_t)sw * (size_t)sh;
 	const uint8_t* cr = cb + (size_t)(sw / 2) * (size_t)(sh / 2);
-	if (!size_frame(frame, tw, th) ||
-	    !resample_plane(luma, sw, crop.left, crop.top, crop.width, crop.height, &frame->luma) ||
-	    !resample_plane(cb, sw / 2, crop.left / 2, crop.top / 2, crop.width / 2, crop.height / 2, &frame->cb) ||
-	    !resample_plane(cr, sw / 2, crop.left / 2, crop.top / 2, crop.width / 2, crop.height / 2, &frame->cr))
+	const source_planes source = {luma, cb, cr, sw, sh, sh / 2, sw, sw / 2};
+	if (!scale_source(&source, false, stream->target_width, stream->target_height, frame))
 	{
 		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("the clip's frame could not be scaled"));
 	}
@@ -548,50 +610,12 @@ bool lb_convert_camera_frame(const lb_camera_layout* layout, dd_view_u8 bytes, i
 	if (converted && scaled)
 	{
 		const frame_crop crop = centre_crop(layout->width, layout->height, width, height);
-		converted = crop.width >= 2 && crop.height >= 1 && size_frame(frame, width, height) &&
-		            resample_plane(native.luma.pixels, native.luma.width, crop.left, crop.top, crop.width, crop.height,
-		                           &frame->luma) &&
-		            resample_plane(native.cb.pixels, native.cb.width, crop.left / 2, crop.top, crop.width / 2,
-		                           crop.height, &frame->cb) &&
-		            resample_plane(native.cr.pixels, native.cr.width, crop.left / 2, crop.top, crop.width / 2,
-		                           crop.height, &frame->cr);
+		const source_planes source = {native.luma.pixels, native.cb.pixels, native.cr.pixels,  native.luma.width,
+		                              native.luma.height, native.cb.height, native.luma.width, native.cb.width};
+		converted = crop.width >= 2 && crop.height >= 2 && scale_source(&source, false, width, height, frame);
 	}
 	lb_frame_free(&native);
 	return converted;
-}
-
-/* The picture's blue, green and red at its own size, each scaled to the frame's and packed back as BGRA. */
-static bool scale_picture(const dd_image_view* picture, int32_t width, int32_t height, const dd_allocator* alloc,
-                          lb_bytes* pixels)
-{
-	const int32_t source_width = (int32_t)picture->width;
-	const int32_t source_height = (int32_t)picture->height;
-	lb_plane channel;
-	lb_plane scaled;
-	bool made = lb_bytes_resize(pixels, (size_t)width * (size_t)height * 4);
-	lb_plane_init(&channel, alloc);
-	lb_plane_init(&scaled, alloc);
-	made = made && lb_plane_resize(&channel, source_width, source_height) && lb_plane_resize(&scaled, width, height);
-	for (size_t c = 0; made && c < 3; ++c)
-	{
-		for (int32_t y = 0; y < source_height; ++y)
-		{
-			const uint8_t* row = (const uint8_t*)picture->pixels + (size_t)y * (size_t)picture->stride;
-			uint8_t* out = lb_plane_row(&channel, y);
-			for (int32_t x = 0; x < source_width; ++x)
-			{
-				out[x] = row[(size_t)x * 4 + c];
-			}
-		}
-		made = resample_plane(channel.pixels, source_width, 0, 0, source_width, source_height, &scaled);
-		for (size_t i = 0; made && i < lb_plane_size(&scaled); ++i)
-		{
-			pixels->p[i * 4 + c] = scaled.pixels[i];
-		}
-	}
-	lb_plane_free(&scaled);
-	lb_plane_free(&channel);
-	return made;
 }
 
 lb_still_result lb_load_still(dd_string path, int32_t width, int32_t height, lb_frame* frame, dd_error* error)
@@ -638,21 +662,33 @@ lb_still_result lb_load_still(dd_string path, int32_t width, int32_t height, lb_
 	}
 	else
 	{
+		/* Converted at its own size, as a camera's frame is, and then scaled by the same path as any source. An odd last
+		   column is left out, since chroma pairs pixels. */
 		const dd_image_view picture = pf_image_view(loaded);
-		lb_bytes pixels;
-		lb_bytes_init(&pixels, alloc);
-		if (picture.width <= 0 || picture.height <= 0)
+		const int32_t source_width = picture.width & ~1;
+		lb_frame native;
+		lb_frame_init(&native, alloc);
+		if (source_width <= 0 || picture.height <= 0)
 		{
 			dd_fail(error, DD_MALFORMED, dd_string_cstr("the picture decoded to pixels that cannot be converted"));
 			result = LB_STILL_FAILED;
 		}
-		else if (!scale_picture(&picture, width, height, alloc, &pixels) ||
-		         !frame_from_bgra(pixels.p, (size_t)width * 4, width, height, frame))
+		else if (!frame_from_bgra(picture.pixels, (size_t)picture.stride, source_width, picture.height, &native))
 		{
-			dd_fail(error, DD_NO_MEMORY, dd_string_cstr("the picture could not be scaled"));
+			dd_fail(error, DD_NO_MEMORY, dd_string_cstr("the picture could not be converted"));
 			result = LB_STILL_FAILED;
 		}
-		lb_bytes_free(&pixels);
+		else
+		{
+			const source_planes source = {native.luma.pixels, native.cb.pixels, native.cr.pixels,  native.luma.width,
+			                              native.luma.height, native.cb.height, native.luma.width, native.cb.width};
+			if (!scale_source(&source, true, width, height, frame))
+			{
+				dd_fail(error, DD_NO_MEMORY, dd_string_cstr("the picture could not be scaled"));
+				result = LB_STILL_FAILED;
+			}
+		}
+		lb_frame_free(&native);
 	}
 	dd_block_free(&loaded->header, alloc);
 	return result;

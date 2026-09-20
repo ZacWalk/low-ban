@@ -137,7 +137,7 @@ static lb_wire* make_wire(dd_test* t)
 static bool encode(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* none,
                    const bool keyframe, const size_t max_bytes, lb_packet* packet)
 {
-	return lb_wire_encode(w, source, importance, none, keyframe, max_bytes, LB_STARTUP_QUALITY, packet);
+	return lb_wire_encode(w, source, importance, none, keyframe, max_bytes, LB_STARTUP_QUALITY, packet, NULL) == DD_OK;
 }
 
 static bool decode(lb_wire* w, const lb_packet* packet, lb_plane* picture)

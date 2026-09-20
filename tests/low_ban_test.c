@@ -124,6 +124,23 @@ void lbt_geometry_free(dd_test* t, lb_geometry* g)
 	}
 }
 
+static void* gate_alloc(void* ctx, size_t size)
+{
+	lbt_gate* gate = (lbt_gate*)ctx;
+	return gate->refuse ? NULL : dd_alloc(gate->inner, size);
+}
+
+static void gate_free(void* ctx, void* p, size_t size)
+{
+	dd_free(((lbt_gate*)ctx)->inner, p, size);
+}
+
+dd_allocator lbt_gate_allocator(lbt_gate* gate)
+{
+	const dd_allocator alloc = {gate_alloc, gate_free, gate};
+	return alloc;
+}
+
 /* name in folder, written NUL-terminated into storage; empty when it does not fit. */
 static dd_string path_in(const dd_string folder, const char* name, const dd_slice_u8 storage)
 {

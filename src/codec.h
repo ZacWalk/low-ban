@@ -25,6 +25,9 @@ typedef struct lb_reconstruction_quality
 	double weighted_psnr;
 } lb_reconstruction_quality;
 
+/* A PSNR is never above this: identical pictures reach it, and a finite ceiling keeps every mean of PSNRs finite. */
+static const double lb_psnr_ceiling_db = 100.0;
+
 /* All zero when the sizes differ or the source is empty. importance weighs the error where it matches the source's
    size, and may be null. */
 lb_reconstruction_quality lb_measure_quality(const lb_plane* source, const lb_plane* reconstructed,
@@ -86,10 +89,12 @@ void lb_wire_reset(lb_wire* w);
 /* The first packet, and any whose picture size differs, is a keyframe that codes every macroblock. After that a packet
    carries what is worth its bits within max_packet_bytes, 0 meaning no cap; new landmarks are always sent. Empty bytes
    mean there is nothing worth sending, and then only the macroblocks' ages, which decide when a waiting macroblock is
-   served, advance. quality is the background's quantiser step. importance may be null. False only when an allocator
-   refused, and then nothing is committed, the ages included. */
-bool lb_wire_encode(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* faces,
-                    bool force_keyframe, size_t max_packet_bytes, int32_t quality, lb_packet* packet);
+   served, advance. quality is the background's quantiser step. importance may be null. DD_NO_MEMORY when an allocator
+   refused, with error saying what: then nothing is committed, the ages included, and coding the packet again can
+   succeed. A warp the packet needs is never dropped silently: its refusal is the error. */
+dd_status lb_wire_encode(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* faces,
+                         bool force_keyframe, size_t max_packet_bytes, int32_t quality, lb_packet* packet,
+                         dd_error* error);
 
 /* Decodes a packet's bytes, and copies the decoded picture into picture when it is not null. False, changing nothing,
    for a packet that is malformed, out of order or truncated, or when an allocator refused. */

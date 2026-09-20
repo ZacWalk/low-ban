@@ -127,14 +127,21 @@ void lb_coded_geometry(const lb_geometry* faces, lb_geometry* coded)
 	}
 }
 
-void lb_analyse_faces(lb_face_detector* detector, const lb_plane* luma, lb_face_analysis* out)
+dd_status lb_analyse_faces(lb_face_detector* detector, const lb_plane* luma, lb_face_analysis* out, dd_error* error)
 {
-	memset(out, 0, sizeof *out);
-	out->count = lb_face_detect(detector, luma, out->faces);
-	for (int32_t i = 0; i < out->count; ++i)
+	lb_face_analysis found;
+	memset(&found, 0, sizeof found);
+	const dd_status status = lb_face_detect(detector, luma, found.faces, &found.count, error);
+	if (status != DD_OK)
 	{
-		out->confidence = lb_max(out->confidence, out->faces[i].confidence);
+		return status;
 	}
+	for (int32_t i = 0; i < found.count; ++i)
+	{
+		found.confidence = lb_max(found.confidence, found.faces[i].confidence);
+	}
+	*out = found;
+	return DD_OK;
 }
 
 static void face_points_of(const lb_point* points, int32_t count, lb_face_points* out)
@@ -143,17 +150,23 @@ static void face_points_of(const lb_point* points, int32_t count, lb_face_points
 	memcpy(out->p, points, (size_t)count * sizeof(lb_point));
 }
 
-bool lb_measure_expression(lb_face_detector* detector, const lb_plane* picture, const lb_face_analysis* faces,
-                           lb_landmark_error* error)
+dd_status lb_measure_expression(lb_face_detector* detector, const lb_plane* picture, const lb_face_analysis* faces,
+                                lb_landmark_error* expression, bool* measured, dd_error* error)
 {
+	*measured = false;
 	if (lb_plane_empty(picture) || faces->count == 0)
 	{
-		return false;
+		return DD_OK;
 	}
 	lb_detected_face found[LB_MAX_DETECTED];
-	const int32_t found_count = lb_face_detect(detector, picture, found);
+	int32_t found_count = 0;
+	const dd_status status = lb_face_detect(detector, picture, found, &found_count, error);
+	if (status != DD_OK)
+	{
+		return status;
+	}
 	lb_landmark_error total = {0.0, 0.0};
-	int32_t measured = 0;
+	int32_t counted = 0;
 	for (int32_t s = 0; s < faces->count; ++s)
 	{
 		const lb_detected_face* source = &faces->faces[s];
@@ -198,15 +211,16 @@ bool lb_measure_expression(lb_face_detector* detector, const lb_plane* picture, 
 		}
 		total.overall += face_error.overall;
 		total.mouth += face_error.mouth;
-		++measured;
+		++counted;
 	}
-	if (measured == 0)
+	if (counted == 0)
 	{
-		return false;
+		return DD_OK;
 	}
-	error->overall = total.overall / measured;
-	error->mouth = total.mouth / measured;
-	return true;
+	expression->overall = total.overall / counted;
+	expression->mouth = total.mouth / counted;
+	*measured = true;
+	return DD_OK;
 }
 
 static void receiver_init(lb_receiver_view* v, const dd_allocator* alloc)
@@ -429,7 +443,7 @@ void lb_call_session_reset(lb_call_session* s)
 	memset(&s->sums, 0, sizeof s->sums);
 }
 
-static bool send_lowban(lb_call_session* s, double seconds)
+static dd_status send_lowban(lb_call_session* s, double seconds, dd_error* error)
 {
 	/* The startup keyframe is the whole scene, whatever it costs. After it, every tick adds the call rate's share to a
 	   bucket that can save up one capped packet, and a packet spends what the bucket holds: a still scene sends little
@@ -446,10 +460,11 @@ static bool send_lowban(lb_call_session* s, double seconds)
 		budget = held > 1 ? held : 1;
 	}
 	lb_packet* packet = &s->packet;
-	if (!lb_wire_encode(s->lowban, &s->coded, &s->coded_importance, &s->coded_points, startup, budget,
-	                    s->lowban_quality, packet))
+	const dd_status coded = lb_wire_encode(s->lowban, &s->coded, &s->coded_importance, &s->coded_points, startup,
+	                                       budget, s->lowban_quality, packet, error);
+	if (coded != DD_OK)
 	{
-		return false;
+		return coded;
 	}
 
 	/* The quality follows the bucket a step a tick: coarser while macroblocks worth sending are left for want of bytes
@@ -468,14 +483,15 @@ static bool send_lowban(lb_call_session* s, double seconds)
 	}
 	if (packet->bytes.len == 0)
 	{
-		return true;
+		return DD_OK;
 	}
 
 	if (!lb_wire_decode(s->lowban, lb_bytes_view(&packet->bytes), NULL))
 	{
 		/* The sender has moved on without the receiver, so both start over from a keyframe on the next tick. */
 		s->lowban_started = false;
-		return false;
+		return dd_fail(error, DD_NO_MEMORY,
+		               dd_string_cstr("out of memory: a low-ban packet was refused, so both ends start over"));
 	}
 	s->lowban_started = true;
 	s->lowban_updated_blocks = packet->updated_blocks;
@@ -508,14 +524,22 @@ static bool send_lowban(lb_call_session* s, double seconds)
 
 	/* The packet has landed and is counted whether or not its picture can be scaled for display. */
 	const lb_plane* coded_shown = lb_wire_shown(s->lowban);
-	return coded_shown == NULL || (lb_plane_resize(&s->lowban_shown, s->frame_width, s->frame_height) &&
-	                               lb_resize_bicubic(coded_shown, &s->lowban_shown));
+	if (coded_shown == NULL)
+	{
+		return DD_OK;
+	}
+	if (!lb_plane_resize(&s->lowban_shown, s->frame_width, s->frame_height) ||
+	    !lb_resize_bicubic(coded_shown, &s->lowban_shown))
+	{
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the low-ban picture could not be scaled"));
+	}
+	return DD_OK;
 }
 
-static bool send_baseline(lb_call_session* s, const lb_face_analysis* faces, double seconds,
-                          const lb_session_options* options)
+static dd_status send_baseline(lb_call_session* s, const lb_face_analysis* faces, double seconds,
+                               const lb_session_options* options, dd_error* error)
 {
-	dd_error error = {DD_OK, ""};
+	dd_error baseline_error = {DD_OK, ""};
 	if (!s->baseline_tried)
 	{
 		s->baseline_tried = true;
@@ -525,27 +549,32 @@ static bool send_baseline(lb_call_session* s, const lb_face_analysis* faces, dou
 		settings.frames_per_second = LB_PACKET_HZ;
 		settings.kbit_per_second = LB_CALL_KBIT_PER_SECOND;
 		settings.face_offset = options->baseline_face_offset ? LB_BASELINE_FACE_OFFSET : 0;
-		const dd_status opened = lb_h264_open(&settings, s->alloc, &s->baseline, &error);
+		const dd_status opened = lb_h264_open(&settings, s->alloc, &s->baseline, &baseline_error);
 		if (opened == DD_TIMEOUT)
 		{
 			/* Windows' encoder is still being tested, and the baseline is tried again on each tick until it is
 			   answered. */
-			snprintf(s->baseline_status, sizeof s->baseline_status, "H.264 baseline waits: %.230s", error.text);
+			snprintf(s->baseline_status, sizeof s->baseline_status, "H.264 baseline waits: %.230s",
+			         baseline_error.text);
 			s->baseline_tried = false;
-			return true;
+			return DD_OK;
 		}
 		if (opened != DD_OK)
 		{
-			snprintf(s->baseline_status, sizeof s->baseline_status, "H.264 baseline unavailable: %.227s", error.text);
+			snprintf(s->baseline_status, sizeof s->baseline_status, "H.264 baseline unavailable: %.227s",
+			         baseline_error.text);
 			/* Memory running out is reported, and the baseline is tried again on the next tick. */
 			s->baseline_tried = opened != DD_NO_MEMORY;
-			return opened != DD_NO_MEMORY;
+			return opened == DD_NO_MEMORY
+			           ? dd_fail(error, DD_NO_MEMORY,
+			                     dd_string_cstr("out of memory: the H.264 baseline could not be opened"))
+			           : DD_OK;
 		}
 		s->baseline_status[0] = '\0';
 	}
 	if (s->baseline == NULL)
 	{
-		return true;
+		return DD_OK;
 	}
 
 	/* The same faces the importance map is built from, at the coded size. */
@@ -556,24 +585,26 @@ static bool send_baseline(lb_call_session* s, const lb_face_analysis* faces, dou
 	}
 
 	lb_bytes* bytes = &s->baseline_bytes;
-	dd_status status = lb_h264_encode(s->baseline, &s->coded, boxes, faces->count, bytes, &error);
+	dd_status status = lb_h264_encode(s->baseline, &s->coded, boxes, faces->count, bytes, &baseline_error);
 	if (status == DD_OK)
 	{
-		status = lb_h264_decode(s->baseline, lb_bytes_view(bytes), &s->baseline_decoded, &error);
+		status = lb_h264_decode(s->baseline, lb_bytes_view(bytes), &s->baseline_decoded, &baseline_error);
 	}
 	if (status != DD_OK)
 	{
 		/* A frame one side lost leaves the decoder behind the encoder, so the baseline closes. When memory ran out it
 		   is reported, and the baseline opens again on the next tick and starts over from a keyframe. */
-		snprintf(s->baseline_status, sizeof s->baseline_status, "H.264 baseline stopped: %.231s", error.text);
+		snprintf(s->baseline_status, sizeof s->baseline_status, "H.264 baseline stopped: %.231s", baseline_error.text);
 		lb_h264_close(s->baseline);
 		s->baseline = NULL;
 		s->baseline_tried = status != DD_NO_MEMORY;
-		return status != DD_NO_MEMORY;
+		return status == DD_NO_MEMORY
+		           ? dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: an H.264 frame could not be coded"))
+		           : DD_OK;
 	}
 	if (bytes->len == 0)
 	{
-		return true;
+		return DD_OK;
 	}
 
 	const int64_t size = (int64_t)bytes->len;
@@ -591,30 +622,41 @@ static bool send_baseline(lb_call_session* s, const lb_face_analysis* faces, dou
 
 	if (!lb_plane_empty(&s->baseline_decoded))
 	{
-		return lb_plane_resize(&s->baseline_shown, s->frame_width, s->frame_height) &&
-		       lb_resize_bicubic(&s->baseline_decoded, &s->baseline_shown);
+		if (!lb_plane_resize(&s->baseline_shown, s->frame_width, s->frame_height) ||
+		    !lb_resize_bicubic(&s->baseline_decoded, &s->baseline_shown))
+		{
+			return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the H.264 picture could not be scaled"));
+		}
 	}
-	return true;
+	return DD_OK;
 }
 
-static bool receive(const lb_plane* source, const lb_plane* importance, const lb_plane* shown,
-                    const lb_face_analysis* faces, lb_face_detector* measure, lb_receiver_view* view)
+static dd_status receive(const lb_plane* source, const lb_plane* importance, const lb_plane* shown,
+                         const lb_face_analysis* faces, lb_face_detector* measure, lb_receiver_view* view,
+                         dd_error* error)
 {
 	if (!lb_plane_copy(&view->picture, shown))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: a received picture could not be copied"));
 	}
 	view->quality = lb_measure_quality(source, shown, importance);
-	view->expression_measured = measure != NULL && lb_measure_expression(measure, shown, faces, &view->expression);
+	bool measured = false;
+	dd_status status = DD_OK;
+	if (measure != NULL)
+	{
+		status = lb_measure_expression(measure, shown, faces, &view->expression, &measured, error);
+	}
+	view->expression_measured = status == DD_OK && measured;
 	if (!view->expression_measured)
 	{
 		memset(&view->expression, 0, sizeof view->expression);
 	}
-	return true;
+	return status;
 }
 
-bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double seconds, const lb_face_analysis* faces,
-                             lb_face_detector* measure, const lb_session_options* options, lb_render_state* state)
+dd_status lb_call_session_process(lb_call_session* s, const lb_frame* frame, double seconds,
+                                  const lb_face_analysis* faces, lb_face_detector* measure,
+                                  const lb_session_options* options, lb_render_state* state, dd_error* error)
 {
 	const int32_t width = lb_frame_width(frame);
 	const int32_t height = lb_frame_height(frame);
@@ -631,7 +673,7 @@ bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double s
 	    !lb_plane_resize(&s->coded, width / LB_CODED_SCALE, height / LB_CODED_SCALE) ||
 	    !lb_plane_resize(&s->coded_importance, width / LB_CODED_SCALE, height / LB_CODED_SCALE))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the sender's planes could not be sized"));
 	}
 	lb_plane_fill(&s->importance, LB_BACKGROUND_IMPORTANCE);
 	s->points.count = 0;
@@ -645,13 +687,20 @@ bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double s
 	lb_resize_bilinear(&s->importance, &s->coded_importance);
 	lb_landmark_filter_apply(&s->smoother, &s->points, seconds, &s->smoothed);
 
-	bool ok = true;
 	if (due(&s->clock, seconds, tick_seconds))
 	{
 		++s->sums.ticks;
 		lb_coded_geometry(&s->smoothed, &s->coded_points);
-		ok = send_lowban(s, seconds);
-		ok = send_baseline(s, faces, seconds, options) && ok;
+		const dd_status sent = send_lowban(s, seconds, error);
+		if (sent != DD_OK)
+		{
+			return sent;
+		}
+		const dd_status baseline = send_baseline(s, faces, seconds, options, error);
+		if (baseline != DD_OK)
+		{
+			return baseline;
+		}
 	}
 
 	state->width = width;
@@ -663,8 +712,15 @@ bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double s
 	}
 	state->confidence = faces->confidence;
 
-	ok = receive(&frame->luma, &s->importance, &s->lowban_shown, faces, measure, &state->lowban) && ok;
-	ok = receive(&frame->luma, &s->importance, &s->baseline_shown, faces, measure, &state->baseline) && ok;
+	dd_status received = receive(&frame->luma, &s->importance, &s->lowban_shown, faces, measure, &state->lowban, error);
+	if (received == DD_OK)
+	{
+		received = receive(&frame->luma, &s->importance, &s->baseline_shown, faces, measure, &state->baseline, error);
+	}
+	if (received != DD_OK)
+	{
+		return received;
+	}
 
 	const double audio = lb_audio_link_kbit_per_second();
 	state->lowban.payload_kbit_per_second = rate_bits_per_second(&s->lowban_rate, seconds, tick_seconds) / 1000.0;
@@ -685,7 +741,7 @@ bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double s
 	                                       audio;
 	state->baseline_face_offset = lb_h264_face_offset_active(s->baseline);
 	memcpy(state->baseline_status, s->baseline_status, sizeof state->baseline_status);
-	return ok;
+	return DD_OK;
 }
 
 const lb_session_totals* lb_call_session_totals(const lb_call_session* s)

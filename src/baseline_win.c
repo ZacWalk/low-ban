@@ -46,7 +46,10 @@ enum
 	profile_main = 77,
 	/* The probe's call: the coded size of a 640x480 capture, at the call's own settings, so it takes the same paths. */
 	probe_width = 320,
-	probe_height = 240
+	probe_height = 240,
+	/* How many times the probe child is started before a failure to start it is the answer. A start that fails is no
+	   verdict on the encoder, so it is tried again, and said while it is. */
+	probe_start_attempts = 3
 };
 
 /* Set in the probe process itself, which must not wait on a probe of its own. */
@@ -54,7 +57,7 @@ static bool probing = false;
 
 typedef enum probe_stage
 {
-	probe_unasked,  /* no one has asked */
+	probe_unasked,  /* no one has asked, or the last start failed and may be tried again */
 	probe_starting, /* the first to ask is starting the child */
 	probe_running,  /* the child runs */
 	probe_answered  /* probe_safe and probe_reason hold the answer, which never changes again */
@@ -70,6 +73,7 @@ static HANDLE probe_process = NULL;
 static HANDLE probe_job = NULL;
 static ULONGLONG probe_started_ms = 0;
 static bool probe_safe = false;
+static uint32_t probe_start_failures = 0;
 static char probe_reason[192];
 
 struct lb_h264_wire
@@ -1030,8 +1034,11 @@ static dd_status look_at_probe(void)
 		}
 		else
 		{
+			/* A child that could not be started says nothing about the encoder, so the start is tried again; only the
+			   last failure, after probe_start_attempts, is the answer. */
 			memcpy(probe_reason, why, sizeof probe_reason);
-			probe_at = probe_answered;
+			++probe_start_failures;
+			probe_at = probe_start_failures < probe_start_attempts ? probe_unasked : probe_answered;
 		}
 	}
 	if (probe_at == probe_running)

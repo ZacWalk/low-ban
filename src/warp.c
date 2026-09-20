@@ -323,35 +323,42 @@ int32_t lb_delaunay_triangles(const lb_point* input, int32_t input_count, lb_mes
 	return result;
 }
 
-bool lb_warp_faces(const lb_plane* reference, const lb_geometry* from, const lb_geometry* to, lb_plane* out)
+/* Whether face a of the held geometry moves onto face b of the new: both have all their landmarks, and they differ. */
+static bool face_moves(const lb_face_points* a, const lb_face_points* b)
 {
-	if (!lb_plane_copy(out, reference) || lb_plane_empty(reference))
+	return a->count == landmark_count && b->count == landmark_count && !same_points(a, b);
+}
+
+dd_status lb_warp_faces(const lb_plane* reference, const lb_geometry* from, const lb_geometry* to, lb_plane* out,
+                        bool* moved)
+{
+	const int32_t faces = lb_min(from->count, to->count);
+	bool any = false;
+	*moved = false;
+	for (int32_t face = 0; face < faces; ++face)
 	{
-		return false;
+		any = any || face_moves(&from->faces[face], &to->faces[face]);
 	}
+	if (!any || lb_plane_empty(reference))
+	{
+		return lb_plane_copy(out, reference) ? DD_OK : DD_NO_MEMORY;
+	}
+
+	/* The covered plane is made before out is touched, so a refusal leaves out as it was. */
 	lb_plane covered;
 	lb_plane_init(&covered, out->alloc);
-	bool moved = false;
-	int32_t faces = lb_min(from->count, to->count);
+	if (!lb_plane_resize(&covered, reference->width, reference->height) || !lb_plane_copy(out, reference))
+	{
+		lb_plane_free(&covered);
+		return DD_NO_MEMORY;
+	}
 	for (int32_t face = 0; face < faces; ++face)
 	{
 		const lb_face_points* a = &from->faces[face];
 		const lb_face_points* b = &to->faces[face];
-		if (a->count != landmark_count || b->count != landmark_count)
+		if (!face_moves(a, b))
 		{
 			continue;
-		}
-		if (same_points(a, b))
-		{
-			continue;
-		}
-		if (lb_plane_empty(&covered))
-		{
-			if (!lb_plane_resize(&covered, reference->width, reference->height))
-			{
-				break;
-			}
-			lb_plane_fill(&covered, 0);
 		}
 		lb_point source[LB_MESH_MAX_POINTS];
 		lb_point target[LB_MESH_MAX_POINTS];
@@ -365,10 +372,10 @@ bool lb_warp_faces(const lb_plane* reference, const lb_geometry* from, const lb_
 			warp_triangle(reference, source[tri.a], source[tri.b], source[tri.c], target[tri.a], target[tri.b],
 			              target[tri.c], &covered, out);
 		}
-		moved = true;
 	}
 	lb_plane_free(&covered);
-	return moved;
+	*moved = true;
+	return DD_OK;
 }
 
 void lb_scale_geometry(const lb_geometry* geometry, int32_t divisor, lb_geometry* out)

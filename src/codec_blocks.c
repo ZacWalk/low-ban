@@ -1546,9 +1546,11 @@ void lb_loop_filter(lb_plane* picture, const lb_block_grid* g, const lb_packet_s
 	}
 }
 
+/* Identical pictures have no finite PSNR of their own, so every PSNR is held to lb_psnr_ceiling_db. */
 static double psnr_from_rmse(double rmse)
 {
-	return rmse == 0.0 ? HUGE_VAL : 20.0 * log10(255.0 / rmse);
+	const double psnr = rmse > 0.0 ? 20.0 * log10(255.0 / rmse) : lb_psnr_ceiling_db;
+	return psnr < lb_psnr_ceiling_db ? psnr : lb_psnr_ceiling_db;
 }
 
 lb_reconstruction_quality lb_measure_quality(const lb_plane* source, const lb_plane* reconstructed,

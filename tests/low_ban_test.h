@@ -43,4 +43,15 @@ dd_string lbt_sample_path(dd_test* t, const char* name, dd_slice_u8 storage);
 /* Removes the run's folder after the last case; false when it could not be. */
 bool lbt_end(void);
 
+/* An allocator that refuses every allocation while refuse is set, and otherwise takes memory from inner: a call made
+   over it is refused its memory on demand, so its status for that refusal can be checked. */
+typedef struct lbt_gate
+{
+	const dd_allocator* inner;
+	bool refuse;
+} lbt_gate;
+
+/* The allocator over gate, which must outlive every block it hands out. */
+dd_allocator lbt_gate_allocator(lbt_gate* gate);
+
 #endif

@@ -100,11 +100,12 @@ void lb_face_detector_destroy(lb_face_detector* d)
 	dd_free(alloc, d, sizeof *d);
 }
 
-int32_t lb_face_detect(lb_face_detector* d, const lb_plane* luma, lb_detected_face* out)
+dd_status lb_face_detect(lb_face_detector* d, const lb_plane* luma, lb_detected_face* out, int32_t* count,
+                         dd_error* error)
 {
 	if (lb_plane_empty(luma))
 	{
-		return 0;
+		return dd_fail(error, DD_INVALID_ARGUMENT, dd_string_cstr("there is no picture to find faces in"));
 	}
 	dd_image_view view = lb_plane_view(luma);
 	view.orientation = DD_ORIENTATION_TOP_LEFT;
@@ -114,16 +115,16 @@ int32_t lb_face_detect(lb_face_detector* d, const lb_plane* luma, lb_detected_fa
 	options.edge = detect_edge;
 	mug_slice_face records = {d->records, MUG_MAX_FACES};
 	mug_detection found = {{0, 0}, 0};
-	/* A view libmug cannot read, or a detection that fails, has no faces. */
-	if (mug_detect(d->detector, &view, &options, &d->scratch, records, &found, NULL) != DD_OK)
+	const dd_status status = mug_detect(d->detector, &view, &options, &d->scratch, records, &found, error);
+	if (status != DD_OK)
 	{
-		return 0;
+		return status;
 	}
-	size_t count = found.count;
-	if (count > LB_MAX_DETECTED)
+	size_t n = found.count;
+	if (n > LB_MAX_DETECTED)
 	{
 		/* The most confident, the stable order kept among equals, then put back in the stable order. */
-		for (size_t i = 1; i < count; ++i)
+		for (size_t i = 1; i < n; ++i)
 		{
 			mug_face moving = d->records[i];
 			size_t j = i;
@@ -134,10 +135,10 @@ int32_t lb_face_detect(lb_face_detector* d, const lb_plane* luma, lb_detected_fa
 			}
 			d->records[j] = moving;
 		}
-		count = LB_MAX_DETECTED;
-		mug_order_faces((mug_slice_face){d->records, count});
+		n = LB_MAX_DETECTED;
+		mug_order_faces((mug_slice_face){d->records, n});
 	}
-	for (size_t i = 0; i < count; ++i)
+	for (size_t i = 0; i < n; ++i)
 	{
 		const mug_face* face = &d->records[i];
 		lb_detected_face* f = &out[i];
@@ -152,7 +153,8 @@ int32_t lb_face_detect(lb_face_detector* d, const lb_plane* luma, lb_detected_fa
 		}
 		f->confidence = face->confidence;
 	}
-	return (int32_t)count;
+	*count = (int32_t)n;
+	return DD_OK;
 }
 
 void lb_add_face_importance(lb_plane* importance, lb_rect box, const lb_point* points, int32_t count)

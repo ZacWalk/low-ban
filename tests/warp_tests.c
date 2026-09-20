@@ -24,7 +24,7 @@ static void warp(dd_test* t)
 	lb_mesh_triangle halves[LB_MESH_MAX_TRIANGLES];
 	lb_point grid[25];
 	lb_point face[LB_FACE_POINT_COUNT];
-	lb_point moved[LB_FACE_POINT_COUNT];
+	lb_point moved_points[LB_FACE_POINT_COUNT];
 	lb_point mesh[LB_MESH_MAX_POINTS];
 	lb_plane reference;
 	lb_plane out;
@@ -39,6 +39,7 @@ static void warp(dd_test* t)
 	int64_t grid_area = 0;
 	int32_t mesh_count;
 	bool translated = true;
+	bool moved = false;
 
 	lb_plane_init(&reference, t->alloc);
 	lb_plane_init(&out, t->alloc);
@@ -81,20 +82,21 @@ static void warp(dd_test* t)
 	{
 		(void)lb_geometry_add(from, face, LB_FACE_POINT_COUNT);
 		/* unchanged geometry copies the picture exactly */
-		DD_EXPECT(t, !lb_warp_faces(&reference, from, from, &out) && lb_plane_eq(&out, &reference));
+		DD_EXPECT(t, lb_warp_faces(&reference, from, from, &out, &moved) == DD_OK && !moved &&
+		                 lb_plane_eq(&out, &reference));
 
 		for (int32_t i = 0; i < LB_FACE_POINT_COUNT; ++i)
 		{
-			moved[i].x = face[i].x + 6;
-			moved[i].y = face[i].y + 4;
+			moved_points[i].x = face[i].x + 6;
+			moved_points[i].y = face[i].y + 4;
 		}
-		(void)lb_geometry_add(to, moved, LB_FACE_POINT_COUNT);
+		(void)lb_geometry_add(to, moved_points, LB_FACE_POINT_COUNT);
 		/* moved geometry warps the picture */
-		DD_EXPECT(t, lb_warp_faces(&reference, from, to, &out));
+		DD_EXPECT(t, lb_warp_faces(&reference, from, to, &out, &moved) == DD_OK && moved);
 
-		for (int32_t y = moved[LB_NOSE_TIP].y - 6; y <= moved[LB_NOSE_TIP].y + 6; ++y)
+		for (int32_t y = moved_points[LB_NOSE_TIP].y - 6; y <= moved_points[LB_NOSE_TIP].y + 6; ++y)
 		{
-			for (int32_t x = moved[LB_NOSE_TIP].x - 6; x <= moved[LB_NOSE_TIP].x + 6; ++x)
+			for (int32_t x = moved_points[LB_NOSE_TIP].x - 6; x <= moved_points[LB_NOSE_TIP].x + 6; ++x)
 			{
 				translated = translated && lb_plane_at(&out, x, y) == lb_plane_at(&reference, x - 6, y - 4);
 			}
@@ -105,7 +107,7 @@ static void warp(dd_test* t)
 		DD_EXPECT(t, lb_plane_at(&out, 5, 5) == lb_plane_at(&reference, 5, 5) &&
 		                 lb_plane_at(&out, 315, 235) == lb_plane_at(&reference, 315, 235));
 
-		(void)lb_warp_faces(&reference, from, to, &again);
+		(void)lb_warp_faces(&reference, from, to, &again, &moved);
 		/* the warp is deterministic */
 		DD_EXPECT(t, lb_plane_eq(&out, &again));
 
@@ -139,8 +141,9 @@ static void geometry_at(const int32_t step, lb_geometry* out)
 static bool frame_at(const lb_plane* scene, const lb_geometry* rest, const int32_t step, lb_geometry* scratch,
                      lb_plane* out)
 {
+	bool moved = false;
 	geometry_at(step, scratch);
-	(void)lb_warp_faces(scene, rest, scratch, out);
+	(void)lb_warp_faces(scene, rest, scratch, out, &moved);
 	return !lb_plane_empty(out);
 }
 
@@ -184,12 +187,13 @@ static warp_outcome run_warped(dd_test* t, const lb_plane* scene, const lb_geome
 			geometry_at(0, start);
 		}
 		result.decodes = frame_at(scene, rest, 0, step_g, &frame0) &&
-		                 lb_wire_encode(wire, &frame0, NULL, start, true, 0, LB_STARTUP_QUALITY, &packet) &&
+		                 lb_wire_encode(wire, &frame0, NULL, start, true, 0, LB_STARTUP_QUALITY, &packet, NULL) ==
+		                     DD_OK &&
 		                 lb_wire_decode(wire, lb_bytes_view(&packet.bytes), &decoded);
 		/* Settled first, so whatever follows is the motion's doing, not the startup's refinement. */
 		for (int32_t settle = 0; settle < 24; ++settle)
 		{
-			if (!lb_wire_encode(wire, &frame0, NULL, start, false, 1200, LB_STARTUP_QUALITY, &packet))
+			if (lb_wire_encode(wire, &frame0, NULL, start, false, 1200, LB_STARTUP_QUALITY, &packet, NULL) != DD_OK)
 			{
 				result.decodes = false;
 				break;
@@ -213,7 +217,8 @@ static warp_outcome run_warped(dd_test* t, const lb_plane* scene, const lb_geome
 				geometry_at(step, step_g);
 				g = step_g;
 			}
-			ok_enc = ok_src && lb_wire_encode(wire, &source, NULL, g, false, 1200, LB_STARTUP_QUALITY, &packet);
+			ok_enc = ok_src &&
+			         lb_wire_encode(wire, &source, NULL, g, false, 1200, LB_STARTUP_QUALITY, &packet, NULL) == DD_OK;
 			result.bytes += (int64_t)packet.bytes.len;
 			if (packet.warped)
 			{
@@ -254,13 +259,13 @@ static bool delta_after_keyframe(const lb_plane* scene, const lb_geometry* rest,
 	if (ok)
 	{
 		geometry_at(0, scratch);
-		ok = lb_wire_encode(target, &f0, NULL, scratch, true, 0, LB_STARTUP_QUALITY, delta) &&
+		ok = lb_wire_encode(target, &f0, NULL, scratch, true, 0, LB_STARTUP_QUALITY, delta, NULL) == DD_OK &&
 		     lb_wire_decode(target, lb_bytes_view(&delta->bytes), picture);
 	}
 	if (ok && frame_at(scene, rest, 2, scratch, &f2))
 	{
 		geometry_at(2, scratch);
-		ok = lb_wire_encode(target, &f2, NULL, scratch, false, 1200, LB_STARTUP_QUALITY, delta);
+		ok = lb_wire_encode(target, &f2, NULL, scratch, false, 1200, LB_STARTUP_QUALITY, delta, NULL) == DD_OK;
 	}
 	else
 	{
@@ -372,7 +377,7 @@ static void warped_stream(dd_test* t)
 			{
 				geometry_at(0, scratch);
 				if (DD_EXPECT(t, lb_wire_encode(key_wire, &decoded, NULL, scratch, true, 0, LB_STARTUP_QUALITY,
-				                                &warped_keyframe) &&
+				                                &warped_keyframe, NULL) == DD_OK &&
 				                     warped_keyframe.bytes.len > 0))
 				{
 					warped_keyframe.bytes.p[0] = (uint8_t)(warped_keyframe.bytes.p[0] | 6u);
@@ -406,7 +411,7 @@ static void warped_stream(dd_test* t)
 static bool send_landmarks(lb_wire* wire, const lb_plane* picture, const lb_geometry* faces, lb_packet* packet,
                            lb_plane* decoded, size_t* bytes)
 {
-	const bool ok = lb_wire_encode(wire, picture, NULL, faces, false, 1200, LB_STARTUP_QUALITY, packet);
+	const bool ok = lb_wire_encode(wire, picture, NULL, faces, false, 1200, LB_STARTUP_QUALITY, packet, NULL) == DD_OK;
 	*bytes = packet->bytes.len;
 	return ok && packet->geometry && lb_wire_decode(wire, lb_bytes_view(&packet->bytes), decoded) &&
 	       lb_geometry_eq(lb_wire_received(wire), faces) && lb_geometry_eq(lb_wire_transmitted(wire), faces);
@@ -450,7 +455,7 @@ static void landmark_wire(dd_test* t)
 		lbt_synthetic_face(100, 80, 60, 0, face);
 		(void)lb_geometry_add(g_face, face, LB_FACE_POINT_COUNT);
 
-		decodes = lb_wire_encode(wire, &picture, NULL, g_face, true, 0, LB_STARTUP_QUALITY, &packet) &&
+		decodes = lb_wire_encode(wire, &picture, NULL, g_face, true, 0, LB_STARTUP_QUALITY, &packet, NULL) == DD_OK &&
 		          lb_wire_decode(wire, lb_bytes_view(&packet.bytes), &decoded);
 		/* landmarks travel exactly in the keyframe */
 		DD_EXPECT(t, decodes && lb_geometry_eq(lb_wire_received(wire), g_face) &&
@@ -458,7 +463,7 @@ static void landmark_wire(dd_test* t)
 
 		for (int32_t step = 0; step < 24; ++step)
 		{
-			if (!lb_wire_encode(wire, &picture, NULL, g_face, false, 1200, LB_STARTUP_QUALITY, &packet))
+			if (lb_wire_encode(wire, &picture, NULL, g_face, false, 1200, LB_STARTUP_QUALITY, &packet, NULL) != DD_OK)
 			{
 				decodes = false;
 				break;
@@ -471,7 +476,8 @@ static void landmark_wire(dd_test* t)
 		}
 		/* a still scene with still landmarks sends nothing */
 		DD_EXPECT(t, decodes &&
-		                 lb_wire_encode(wire, &picture, NULL, g_face, false, 1200, LB_STARTUP_QUALITY, &packet) &&
+		                 lb_wire_encode(wire, &picture, NULL, g_face, false, 1200, LB_STARTUP_QUALITY, &packet, NULL) ==
+		                     DD_OK &&
 		                 packet.bytes.len == 0);
 
 		/* A head that moves without changing expression is one shift and no residuals. */
@@ -547,7 +553,7 @@ static void landmark_over_budget(dd_test* t)
 
 		lbt_synthetic_face(100, 80, 60, 0, points);
 		(void)lb_geometry_add(face, points, LB_FACE_POINT_COUNT);
-		DD_EXPECT(t, lb_wire_encode(wire, &picture, NULL, face, true, 0, LB_STARTUP_QUALITY, &packet) &&
+		DD_EXPECT(t, lb_wire_encode(wire, &picture, NULL, face, true, 0, LB_STARTUP_QUALITY, &packet, NULL) == DD_OK &&
 		                 lb_wire_decode(wire, lb_bytes_view(&packet.bytes), &decoded));
 
 		*moved = *face;
@@ -557,7 +563,7 @@ static void landmark_over_budget(dd_test* t)
 			moved->faces[0].p[i].y -= 3;
 		}
 		/* Nothing but the shift fits in one byte, so the packet is landmarks alone, and larger than its budget. */
-		sent = lb_wire_encode(wire, &picture, NULL, moved, false, budget, LB_STARTUP_QUALITY, &packet);
+		sent = lb_wire_encode(wire, &picture, NULL, moved, false, budget, LB_STARTUP_QUALITY, &packet, NULL) == DD_OK;
 		DD_EXPECT(t, sent && packet.geometry && !packet.keyframe && packet.bytes.len > budget);
 		DD_EXPECT(t, sent && lb_wire_decode(wire, lb_bytes_view(&packet.bytes), &decoded) &&
 		                 lb_geometry_eq(lb_wire_received(wire), moved) && lb_wire_in_sync(wire));
@@ -676,9 +682,98 @@ static void landmark_filter(dd_test* t)
 	}
 }
 
+/* Codes the startup keyframe and two settled packets of the scene's motion, so the wire holds a picture and a warp to
+   predict the next packet from. */
+static bool prime_wire(dd_test* t, lb_wire* wire, const lb_plane* scene, const lb_geometry* rest, lb_plane* source,
+                       lb_geometry* scratch, lb_plane* decoded, lb_packet* packet)
+{
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	bool ok = frame_at(scene, rest, 0, scratch, source);
+	geometry_at(0, scratch);
+	ok = ok && lb_wire_encode(wire, source, NULL, scratch, true, 0, LB_STARTUP_QUALITY, packet, &error) == DD_OK &&
+	     lb_wire_decode(wire, lb_bytes_view(&packet->bytes), decoded);
+	for (int32_t step = 1; ok && step <= 2; ++step)
+	{
+		ok = frame_at(scene, rest, step, scratch, source);
+		geometry_at(step, scratch);
+		ok = ok &&
+		     lb_wire_encode(wire, source, NULL, scratch, false, 1200, LB_STARTUP_QUALITY, packet, &error) == DD_OK &&
+		     lb_wire_decode(wire, lb_bytes_view(&packet->bytes), decoded);
+	}
+	return ok && DD_EXPECT(t, lb_wire_in_sync(wire));
+}
+
+/* A warp the allocator refuses is refused, never dropped. Two wires share one history; on one, the next packet's warp is
+   refused its plane, and the encode says so and commits nothing. Coded again with memory, that packet is the one the
+   other wire sends unrefused, warp and all. */
+static void warp_refusal(dd_test* t)
+{
+	lb_plane scene;
+	lb_plane source;
+	lb_plane decoded;
+	lb_geometry* rest = lbt_geometry(t);
+	lb_geometry* step_g = lbt_geometry(t);
+	lb_packet packet;
+	lb_packet reference;
+	lb_wire* refused = NULL;
+	lb_wire* plain = NULL;
+	dd_error error;
+	dd_status status;
+
+	memset(&error, 0, sizeof error);
+	lb_plane_init(&scene, t->alloc);
+	lb_plane_init(&source, t->alloc);
+	lb_plane_init(&decoded, t->alloc);
+	lb_packet_init(&packet, t->alloc);
+	lb_packet_init(&reference, t->alloc);
+	if (rest != NULL && step_g != NULL && DD_EXPECT(t, lbt_textured_scene(&scene, 320, 240)) &&
+	    DD_EXPECT_OK(t, lb_wire_create(t->alloc, &refused, &error)) &&
+	    DD_EXPECT_OK(t, lb_wire_create(t->alloc, &plain, &error)))
+	{
+		geometry_at(0, rest);
+		const bool primed = prime_wire(t, refused, &scene, rest, &source, step_g, &decoded, &packet) &&
+		                    prime_wire(t, plain, &scene, rest, &source, step_g, &decoded, &packet);
+		if (DD_EXPECT(t, primed && frame_at(&scene, rest, 3, step_g, &source)))
+		{
+			geometry_at(3, step_g);
+			/* The next allocation is the plane the warp needs: refused, it is the encode's status, and it says the
+			   warp was refused rather than passing for a packet that needed none. */
+			dd_tally_refuse_nth(&t->tally, 1);
+			status = lb_wire_encode(refused, &source, NULL, step_g, false, 1200, LB_STARTUP_QUALITY, &packet, &error);
+			t->tally.refuse_at = 0;
+			DD_EXPECT(t, status == DD_NO_MEMORY && strstr(error.text, "warp") != NULL && packet.bytes.len == 0);
+			/* a refused encode commits nothing: the wire still agrees with its decoder */
+			DD_EXPECT(t, lb_wire_in_sync(refused));
+
+			memset(&error, 0, sizeof error);
+			status = lb_wire_encode(refused, &source, NULL, step_g, false, 1200, LB_STARTUP_QUALITY, &packet, &error);
+			DD_EXPECT_OK(t, status);
+			DD_EXPECT_OK(t, lb_wire_encode(plain, &source, NULL, step_g, false, 1200, LB_STARTUP_QUALITY, &reference,
+			                               NULL));
+			/* the retry is the packet the unrefused wire sends, and it carries the warp the refusal asked for */
+			DD_EXPECT(t, reference.warped && packet.warped == reference.warped &&
+			                 packet.bytes.len == reference.bytes.len &&
+			                 memcmp(packet.bytes.p, reference.bytes.p, packet.bytes.len) == 0);
+			DD_EXPECT(t, lb_wire_decode(refused, lb_bytes_view(&packet.bytes), &decoded) && lb_wire_in_sync(refused));
+		}
+	}
+
+	lb_wire_destroy(plain);
+	lb_wire_destroy(refused);
+	lb_packet_free(&reference);
+	lb_packet_free(&packet);
+	lb_plane_free(&decoded);
+	lb_plane_free(&source);
+	lb_plane_free(&scene);
+	lbt_geometry_free(t, step_g);
+	lbt_geometry_free(t, rest);
+}
+
 static const dd_test_case warp_cases[] = {
 	{"warp", warp},
 	{"warped_stream", warped_stream},
+	{"warp_refusal", warp_refusal},
 	{"landmark_wire", landmark_wire},
 	{"landmark_over_budget", landmark_over_budget},
 	{"landmark_filter", landmark_filter},

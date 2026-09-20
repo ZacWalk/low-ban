@@ -171,6 +171,7 @@ bool lb_sample_is_clip(dd_string name)
 	return lb_is_clip(name);
 }
 
+/* Whether a path names its place from a root: "/x", "\x" or "C:...". */
 bool lb_path_is_absolute(dd_string path)
 {
 	if (path.len == 0)
@@ -183,4 +184,48 @@ bool lb_path_is_absolute(dd_string path)
 	}
 	return path.len >= 2 && path.p[1] == ':' &&
 	       ((path.p[0] >= 'A' && path.p[0] <= 'Z') || (path.p[0] >= 'a' && path.p[0] <= 'z'));
+}
+
+bool lb_sample_name_ok(dd_string name)
+{
+	bool only_dots = name.len > 0;
+	if (name.len == 0)
+	{
+		return false;
+	}
+	for (size_t i = 0; i < name.len; ++i)
+	{
+		const uint8_t c = name.p[i];
+		if (c == '/' || c == '\\' || c == ':' || c == '\0')
+		{
+			return false;
+		}
+		only_dots = only_dots && c == '.';
+	}
+	/* "." and ".." name the folder and its parent; a name of dots alone is none of a file. */
+	return !only_dots;
+}
+
+dd_status lb_samples_resolve(dd_string folder, dd_string name, dd_slice_u8 storage, dd_string* path)
+{
+	*path = dd_string_make(NULL, 0);
+	if (!lb_sample_name_ok(name))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	if (folder.len == 0)
+	{
+		return DD_NOT_FOUND;
+	}
+	const size_t n = folder.len + 1 + name.len;
+	if (n >= storage.len)
+	{
+		return DD_TOO_LARGE;
+	}
+	memcpy(storage.p, folder.p, folder.len);
+	storage.p[folder.len] = '/';
+	memcpy(storage.p + folder.len + 1, name.p, name.len);
+	storage.p[n] = 0;
+	*path = dd_string_make(storage.p, n);
+	return DD_OK;
 }

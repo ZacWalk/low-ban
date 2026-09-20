@@ -21,6 +21,7 @@ static void detector(dd_test* t)
 	lb_frame sample;
 	uint8_t path_buf[4096];
 	dd_string sample_path;
+	int32_t count = -1;
 
 	memset(&error, 0, sizeof error);
 	if (!DD_EXPECT_OK(t, lb_face_detector_create(t->alloc, &det, &error)))
@@ -35,7 +36,7 @@ static void detector(dd_test* t)
 
 	/* a skin coloured blob is not reported as a face */
 	DD_EXPECT(t, lbt_face_frame(&ellipse, 640, 480, 320, 200, 60, 80) &&
-	                 lb_face_detect(det, &ellipse.luma, detected) == 0);
+	                 lb_face_detect(det, &ellipse.luma, detected, &count, &error) == DD_OK && count == 0);
 
 	if (DD_EXPECT(t, lb_plane_resize(&noise, 640, 480)))
 	{
@@ -47,10 +48,10 @@ static void detector(dd_test* t)
 			noise.pixels[i] = (uint8_t)(seed >> 24);
 		}
 		/* random noise is not reported as a face */
-		DD_EXPECT(t, lb_face_detect(det, &noise, detected) == 0);
+		DD_EXPECT(t, lb_face_detect(det, &noise, detected, &count, &error) == DD_OK && count == 0);
 	}
-	/* an empty frame is handled */
-	DD_EXPECT(t, lb_face_detect(det, &empty_img, detected) == 0);
+	/* a picture with no luma to read is an invalid argument, not a picture without faces */
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, lb_face_detect(det, &empty_img, detected, &count, &error));
 
 	/* A real face, from the stills the evaluation scores, read as the camera delivers frames. */
 	sample_path = lbt_sample_path(t, "samp01.png", dd_slice_u8_make(path_buf, sizeof path_buf));
@@ -61,8 +62,8 @@ static void detector(dd_test* t)
 	}
 	else
 	{
-		const int32_t count = lb_face_detect(det, &sample.luma, detected);
 		char note[96];
+		DD_EXPECT_OK(t, lb_face_detect(det, &sample.luma, detected, &count, &error));
 		(void)snprintf(note, sizeof note, "%d faces in samp01.png", (int)count);
 		dd_test_note(t, note);
 		/* the sample's face is found */
@@ -72,11 +73,12 @@ static void detector(dd_test* t)
 			const lb_point* p;
 			bool inside = true;
 			lb_detected_face again[LB_MAX_DETECTED];
-			int32_t again_count;
+			int32_t again_count = -1;
 			bool same;
 			lb_face_analysis analysis;
 			lb_landmark_error unchanged;
 			lb_plane blank;
+			bool measured = false;
 
 			for (int32_t i = 1; i < count; ++i)
 			{
@@ -99,7 +101,8 @@ static void detector(dd_test* t)
 			/* the landmarks lie inside the face's box */
 			DD_EXPECT(t, inside);
 
-			again_count = lb_face_detect(det, &sample.luma, again);
+			again_count = -1;
+			DD_EXPECT_OK(t, lb_face_detect(det, &sample.luma, again, &again_count, &error));
 			same = again_count == count;
 			for (int32_t i = 0; same && i < count; ++i)
 			{
@@ -114,9 +117,10 @@ static void detector(dd_test* t)
 			DD_EXPECT(t, same);
 
 			/* The receivers are scored by finding the face again: in an unchanged picture it has not moved. */
-			lb_analyse_faces(det, &sample.luma, &analysis);
+			DD_EXPECT_OK(t, lb_analyse_faces(det, &sample.luma, &analysis, &error));
 			/* landmarks found again in the same picture have no error */
-			DD_EXPECT(t, lb_measure_expression(det, &sample.luma, &analysis, &unchanged) && unchanged.overall == 0.0);
+			DD_EXPECT(t, lb_measure_expression(det, &sample.luma, &analysis, &unchanged, &measured, &error) == DD_OK &&
+			                 measured && unchanged.overall == 0.0);
 
 			lb_plane_init(&blank, t->alloc);
 			if (DD_EXPECT(t, lb_plane_resize(&blank, 640, 480)))
@@ -124,7 +128,8 @@ static void detector(dd_test* t)
 				lb_landmark_error lost;
 				lb_plane_fill(&blank, 128);
 				/* a face lost from the received picture counts as a whole eye spacing out */
-				DD_EXPECT(t, lb_measure_expression(det, &blank, &analysis, &lost) && lost.overall == 1.0);
+				DD_EXPECT(t, lb_measure_expression(det, &blank, &analysis, &lost, &measured, &error) == DD_OK &&
+				                 measured && lost.overall == 1.0);
 			}
 			lb_plane_free(&blank);
 		}
@@ -135,6 +140,53 @@ static void detector(dd_test* t)
 	lb_plane_free(&noise);
 	lb_frame_free(&ellipse);
 	lb_face_detector_destroy(det);
+}
+
+/* A detector whose scratch is refused is a status, never a picture without faces: detection says so, and a measure that
+   cannot look for a face says so too, rather than counting the face as a whole eye spacing out. */
+static void detector_refusal(dd_test* t)
+{
+	uint8_t path_buf[4096];
+	const dd_string sample_path = lbt_sample_path(t, "samp01.png", dd_slice_u8_make(path_buf, sizeof path_buf));
+	lbt_gate refusing = {t->alloc, false};
+	const dd_allocator gated = lbt_gate_allocator(&refusing);
+	lb_face_detector* det = NULL;
+	lb_frame sample;
+	lb_detected_face detected[LB_MAX_DETECTED];
+	lb_face_analysis faces;
+	lb_point points[LB_FACE_POINT_COUNT];
+	lb_landmark_error expression = {0.0, 0.0};
+	dd_error error;
+	int32_t count = -1;
+	bool measured = true;
+
+	memset(&error, 0, sizeof error);
+	lb_frame_init(&sample, t->alloc);
+	if (sample_path.len == 0 || lb_load_still(sample_path, 640, 480, &sample, &error) != LB_STILL_LOADED)
+	{
+		dd_test_skip(t, error.text[0] != '\0' ? error.text : "samples/samp01.png could not be read");
+	}
+	else if (DD_EXPECT_OK(t, lb_face_detector_create(&gated, &det, &error)))
+	{
+		/* The detector's first detection takes its scratch from the allocator, which now refuses. */
+		refusing.refuse = true;
+		DD_EXPECT(t, lb_face_detect(det, &sample.luma, detected, &count, &error) == DD_NO_MEMORY && count == -1);
+
+		lbt_synthetic_face(160, 120, 120, 0, points);
+		memset(&faces, 0, sizeof faces);
+		faces.count = 1;
+		faces.faces[0].point_count = LB_FACE_POINT_COUNT;
+		memcpy(faces.faces[0].points, points, sizeof points);
+		DD_EXPECT(t, lb_measure_expression(det, &sample.luma, &faces, &expression, &measured, &error) == DD_NO_MEMORY &&
+		                 !measured && expression.overall == 0.0);
+
+		/* Once the allocator takes memory again the same detector finds the sample's face: the refusal was the
+		   detector's, and nothing it kept is lost. */
+		refusing.refuse = false;
+		DD_EXPECT(t, lb_face_detect(det, &sample.luma, detected, &count, &error) == DD_OK && count > 0);
+		lb_face_detector_destroy(det);
+	}
+	lb_frame_free(&sample);
 }
 
 static int32_t prior_value(const double x, const double y)
@@ -203,6 +255,7 @@ static void importance(dd_test* t)
 
 static const dd_test_case face_cases[] = {
 	{"detector", detector},
+	{"detector_refusal", detector_refusal},
 	{"importance", importance},
 };
 

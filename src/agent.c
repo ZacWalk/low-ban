@@ -5,6 +5,7 @@
    status, snapshot and the tools that act say the window shows. */
 
 #include "app.h"
+#include "capture.h"
 #include "samples.h"
 
 #include "libdesktop/sys/atomic.h"
@@ -78,12 +79,14 @@ static void json_key(txt_json_writer* j, const char* key)
 static lb_render_state latest;
 static bool latest_ready;
 
-static bool take_latest(void)
+/* DD_OK when latest holds the newest result; DD_NOT_FOUND when there is none yet, and DD_NO_MEMORY when it could not be
+   copied. */
+static dd_status take_latest(void)
 {
 	lb_app* a = lb_app_state();
 	if (a->engine == NULL || !a->started || a->closing)
 	{
-		return false;
+		return DD_NOT_FOUND;
 	}
 	if (!latest_ready)
 	{
@@ -127,7 +130,7 @@ static void write_view(txt_json_writer* json, ld_string_buf* text)
 		add_text(text, "Replaying ");
 		ld_string_buf_add(text, replay);
 	}
-	if (take_latest())
+	if (take_latest() == DD_OK)
 	{
 		json_key(json, "status");
 		txt_json_writer_object(json);
@@ -190,11 +193,17 @@ static void first_picture(void* ctx, bool ready, ui_agent_result* r)
 		ui_agent_result_fail(r, cstr("The source was stopped"));
 		return;
 	}
-	if (take_latest())
+	const dd_status copied = take_latest();
+	if (copied == DD_OK)
 	{
 		(void)snprintf(line, sizeof line, "%s: %d %s, best confidence %d%%", a->answer_doing, (int)latest.face_count,
 		               latest.face_count == 1 ? "face" : "faces", (int)latest.confidence);
 		say(r, line);
+		return;
+	}
+	if (copied == DD_NO_MEMORY)
+	{
+		ui_agent_result_fail(r, cstr("There was not the memory to copy the first picture: call the tool again"));
 		return;
 	}
 	status = a->engine != NULL ? lb_engine_status(a->engine, dd_slice_u8_make(storage, sizeof storage))
@@ -254,25 +263,38 @@ static void tool_replay_start(void* ctx, ui_agent_call* call)
 	uint8_t path_storage[LB_PATH_CAP];
 	dd_string source = given;
 	dd_string name;
-	char line[LB_PATH_CAP + 32];
+	char line[LB_PATH_CAP + 96];
 	(void)ctx;
-	/* A name that is not found where the program runs is looked for in samples/. */
+	/* A name that is not found where the program runs is looked for in samples/, as a plain file name there and never
+	   as a path that leaves that folder. */
 	if (!lb_path_is_absolute(given) && !exists(given))
 	{
 		const dd_string folder = lb_samples_folder(dd_slice_u8_make(folder_storage, sizeof folder_storage));
-		if (folder.len != 0 && folder.len + 1 + given.len < sizeof path_storage)
+		const dd_status resolved = lb_samples_resolve(folder, given,
+		                                              dd_slice_u8_make(path_storage, sizeof path_storage), &source);
+		if (resolved == DD_INVALID_ARGUMENT && given.len != 0)
 		{
-			memcpy(path_storage, folder.p, folder.len);
-			path_storage[folder.len] = '/';
-			memcpy(path_storage + folder.len + 1, given.p, given.len);
-			path_storage[folder.len + 1 + given.len] = 0;
-			source = dd_string_make(path_storage, folder.len + 1 + given.len);
+			(void)snprintf(line, sizeof line,
+			               "%.*s is not a plain file name in samples/: it names a folder or leaves it", (int)given.len,
+			               (const char*)given.p);
+			ui_agent_result_fail(r, cstr(line));
+			return;
+		}
+		if (resolved != DD_OK)
+		{
+			source = given;
 		}
 	}
 	if (!is_file(source))
 	{
 		(void)snprintf(line, sizeof line, "There is no file %.*s", (int)given.len, (const char*)given.p);
 		ui_agent_result_fail(r, cstr(line));
+		return;
+	}
+	if (lb_is_mp4(source) && !lb_mp4_replay_available())
+	{
+		ui_agent_result_fail(r,
+		                     cstr("MP4 clips replay on Windows only: here replay a YUV4MPEG2 (.y4m) clip or a still"));
 		return;
 	}
 	if (!source_request_accepted(call, lb_start_replay(source)))
@@ -323,6 +345,7 @@ static void tool_samples_list(void* ctx, ui_agent_call* call)
 	json = ui_agent_result_json(r);
 	txt_json_writer_object(json);
 	json_text(json, "folder", dd_string_make((const uint8_t*)samples.folder, samples.folder_len));
+	json_bool(json, "mp4_replay", lb_mp4_replay_available());
 	json_key(json, "samples");
 	txt_json_writer_array(json);
 	(void)snprintf(line, sizeof line, "%zu sample%s in %s:", samples.count, samples.count == 1 ? "" : "s",
@@ -334,13 +357,16 @@ static void tool_samples_list(void* ctx, ui_agent_call* call)
 		const lb_sample* s = &samples.items[i];
 		const dd_string name = cstr(s->name);
 		const char* kind = lb_sample_is_clip(name) ? "clip" : "still";
+		const bool playable = !lb_is_mp4(name) || lb_mp4_replay_available();
 		txt_json_writer_object(json);
 		json_text(json, "name", name);
 		json_text(json, "path", lb_samples_path(&samples, i, dd_slice_u8_make(path_storage, sizeof path_storage)));
 		json_text(json, "kind", cstr(kind));
+		json_bool(json, "playable", playable);
 		json_int(json, "bytes", (int64_t)s->bytes);
 		txt_json_writer_end_object(json);
-		(void)snprintf(line, sizeof line, "\n  %s (%s, %" PRIu64 " bytes)", s->name, kind, s->bytes);
+		(void)snprintf(line, sizeof line, "\n  %s (%s, %" PRIu64 " bytes%s)", s->name, kind, s->bytes,
+		               playable ? "" : ", not replayable on this system");
 		add_text(&r->text, line);
 	}
 	txt_json_writer_end_array(json);
@@ -368,14 +394,21 @@ static void tool_codec_metrics(void* ctx, ui_agent_call* call)
 {
 	lb_app* a = lb_app_state();
 	ui_agent_result* r = ui_agent_call_result(call);
-	txt_json_writer* json = ui_agent_result_json(r);
+	txt_json_writer* json;
 	uint8_t name_storage[LB_NAME_CAP];
 	const char* kind = lb_source_kind();
 	const dd_string replay = a->engine != NULL
 	                             ? lb_engine_replay_name(a->engine, dd_slice_u8_make(name_storage, sizeof name_storage))
 	                             : dd_string_make(NULL, 0);
 	char line[768];
+	const dd_status copied = take_latest();
 	(void)ctx;
+	if (copied == DD_NO_MEMORY)
+	{
+		ui_agent_result_fail(r, cstr("There was not the memory to copy the latest frame: call codec_metrics again"));
+		return;
+	}
+	json = ui_agent_result_json(r);
 	txt_json_writer_object(json);
 	json_text(json, "source", cstr(kind));
 	json_text(json, "replaying", replay);
@@ -383,7 +416,7 @@ static void tool_codec_metrics(void* ctx, ui_agent_call* call)
 	json_bool(json, "recording", a->engine != NULL && lb_engine_recording(a->engine));
 	json_number(json, "source_fps", a->engine != NULL ? lb_engine_source_fps(a->engine) : 0.0);
 	json_number(json, "processed_fps", a->engine != NULL ? lb_engine_processed_fps(a->engine) : 0.0);
-	if (take_latest())
+	if (copied == DD_OK)
 	{
 		const int32_t boxes = latest.face_count < LB_MAX_DETECTED ? latest.face_count : LB_MAX_DETECTED;
 		const char* packet = latest.lowban_keyframe ? "startup_keyframe"
@@ -768,7 +801,7 @@ static const ui_agent_tool tools[] = {
 		 "Shows a clip - a .y4m sequence, or on Windows a recorded .mp4 - or a still picture in place "
 		 "of the camera, which stays off, from its start again whenever it ends, and answers once its "
 		 "first picture has been coded or with why it cannot be played. A path that is not found is "
-		 "looked for in samples/."),
+		 "looked for by its file name in samples/, and an MP4 is replayed on Windows only."),
      .input_schema = DD_STR("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The "
                             "clip or picture: a path, or a name in samples/\"}},\"required\":[\"path\"],"
                             "\"additionalProperties\":false}"),
@@ -786,7 +819,8 @@ static const ui_agent_tool tools[] = {
 	{.name = DD_STR("samples_list"),
      .title = DD_STR("List sample clips and stills"),
      .description = DD_STR("Lists sample stills (.png, .jpg) and clips (.y4m, .mp4) in low-ban's samples/ folder that "
-                           "replay_start and evaluate_samples can use."),
+                           "replay_start and evaluate_samples can use. playable says whether this system replays each "
+                           "one; mp4_replay says whether MP4 clips replay here at all (Windows only)."),
      .input_schema = DD_STR("{\"type\":\"object\",\"additionalProperties\":false}"),
      .tier = UI_AGENT_TIER_READ,
      .flags = UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_IDEMPOTENT,

@@ -1,7 +1,8 @@
 /* Offline evaluation, with no camera. The PNG stills in ../samples are scored as startup pictures against H.264 at the
-   same byte count, and any clips there - recorded ones (.mp4) or YUV4MPEG2 test sequences (.y4m) in ../samples/ - are
-   played through the full call session, both wires, exactly as the window runs them. Where H.264 is unavailable, as on
-   Linux, its columns are left unscored and the output says why. */
+   same byte count, and any clips there - recorded ones (.mp4, on Windows) or YUV4MPEG2 test sequences (.y4m) in
+   ../samples/ - are played through the full call session, both wires, exactly as the window runs them. Where H.264 is
+   unavailable, as on Linux, its columns are left unscored and the output says why. A picture that cannot be scored - the
+   face detector failed on it - is said so and left out, never scored as though no face were there. */
 #include "app.h"
 
 #include "baseline.h"
@@ -10,6 +11,7 @@
 #include "face.h"
 #include "landmarks.h"
 #include "samples.h"
+#include "score.h"
 #include "session.h"
 
 #include <stdio.h>
@@ -22,81 +24,28 @@ enum
 	LINE_CAP = 1024
 };
 
-/* Sums of what a receiver showed, scored the way the window scores it. */
-typedef struct tally
-{
-	double psnr;
-	double face_psnr;
-	double expression;
-	double mouth;
-	int32_t pictures;
-	int32_t expressions;
-} tally;
-
-static void tally_add(tally* t, lb_reconstruction_quality quality, const lb_landmark_error* error)
-{
-	t->psnr += quality.psnr;
-	t->face_psnr += quality.weighted_psnr;
-	++t->pictures;
-	if (error == NULL)
-	{
-		return;
-	}
-	t->expression += error->overall;
-	t->mouth += error->mouth;
-	++t->expressions;
-}
-
-static void tally_add_view(tally* t, const lb_receiver_view* view)
-{
-	if (!lb_plane_empty(&view->picture))
-	{
-		tally_add(t, view->quality, view->expression_measured ? &view->expression : NULL);
-	}
-}
-
-static void tally_add_tally(tally* t, const tally* other)
-{
-	t->psnr += other->psnr;
-	t->face_psnr += other->face_psnr;
-	t->expression += other->expression;
-	t->mouth += other->mouth;
-	t->pictures += other->pictures;
-	t->expressions += other->expressions;
-}
-
-static double mean_psnr(const tally* t)
-{
-	return t->pictures > 0 ? t->psnr / t->pictures : 0.0;
-}
-
-static double mean_face_psnr(const tally* t)
-{
-	return t->pictures > 0 ? t->face_psnr / t->pictures : 0.0;
-}
-
-/* Percentages of the eye spacing; -1 when nothing could be measured. */
-static double mean_expression(const tally* t)
-{
-	return t->expressions > 0 ? t->expression / t->expressions * 100.0 : -1.0;
-}
-
-static double mean_mouth(const tally* t)
-{
-	return t->expressions > 0 ? t->mouth / t->expressions * 100.0 : -1.0;
-}
-
 static void print_line(const char* text)
 {
 	lb_print_c(text);
 }
 
-static void print_scores(const tally* scores)
+/* The four numbers a receiver's columns print, from its scores over the pictures it has. */
+static void print_scores(const lb_score* scores)
 {
 	char line[128];
-	(void)snprintf(line, sizeof line, ",%.2f,%.2f,%.2f", mean_psnr(scores), mean_face_psnr(scores),
-	               mean_expression(scores));
+	(void)snprintf(line, sizeof line, ",%.2f,%.2f,%.2f", lb_score_mean_psnr(scores), lb_score_mean_face_psnr(scores),
+	               lb_score_mean_expression(scores));
 	print_line(line);
+}
+
+/* A receiver's picture, scored with its landmark error where it was measured. A receiver that has no picture yet is left
+   out of the scores. */
+static void score_view(lb_score* scores, const lb_receiver_view* view)
+{
+	if (!lb_plane_empty(&view->picture))
+	{
+		lb_score_add(scores, view->quality, 0.0, view->expression_measured ? &view->expression : NULL);
+	}
 }
 
 /* The evaluation's working state: the pictures it reuses from sample to sample, from the allocator. */
@@ -126,22 +75,28 @@ typedef struct evaluation
 	char path[LB_PATH_CAP];
 } evaluation;
 
-/* Scores a picture decoded at the coded size: upscaled as the window shows it, then PSNR, face-weighted PSNR and the
-   error of the landmarks found in it. */
-static bool score_still(evaluation* ev, const lb_plane* coded_picture, tally* scores)
+/* Scores a picture decoded at the coded size, upscaled as the window shows it: PSNR, face-weighted PSNR, the error of the
+   landmarks found in it, and the picture's size in kbit. A face detection that fails is its status. */
+static dd_status score_still(evaluation* ev, const lb_plane* coded_picture, double kbit, lb_score* scores,
+                             dd_error* error)
 {
-	lb_landmark_error error;
-	bool measured;
+	lb_landmark_error expression = {0.0, 0.0};
+	bool measured = false;
 	memset(scores, 0, sizeof *scores);
 	if (!lb_plane_resize(&ev->shown, lb_frame_width(&ev->frame), lb_frame_height(&ev->frame)) ||
 	    !lb_resize_bicubic(coded_picture, &ev->shown))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY,
+		               dd_string_cstr("out of memory: the picture could not be scaled for scoring"));
 	}
-	memset(&error, 0, sizeof error);
-	measured = lb_measure_expression(ev->detector, &ev->shown, &ev->faces, &error);
-	tally_add(scores, lb_measure_quality(&ev->frame.luma, &ev->shown, &ev->importance), measured ? &error : NULL);
-	return true;
+	const dd_status status = lb_measure_expression(ev->detector, &ev->shown, &ev->faces, &expression, &measured, error);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	lb_score_add(scores, lb_measure_quality(&ev->frame.luma, &ev->shown, &ev->importance), kbit,
+	             measured ? &expression : NULL);
+	return DD_OK;
 }
 
 static void swap_bytes(lb_bytes* a, lb_bytes* b)
@@ -223,17 +178,22 @@ static dd_string sample_path(evaluation* ev, const lb_samples* list, size_t i)
 	return lb_samples_path(list, i, dd_slice_u8_make((uint8_t*)ev->path, sizeof ev->path));
 }
 
-/* The detected faces as the coded picture's boxes and landmarks, and the importance map the quality is weighed by. */
-static bool prepare_faces(evaluation* ev)
+/* The detected faces as the coded picture's boxes and landmarks, and the importance map the quality is weighed by. A face
+   detection that fails is its status, and nothing is prepared. */
+static dd_status prepare_faces(evaluation* ev, dd_error* error)
 {
 	const int32_t width = lb_frame_width(&ev->frame);
 	const int32_t height = lb_frame_height(&ev->frame);
-	lb_analyse_faces(ev->detector, &ev->frame.luma, &ev->faces);
+	const dd_status found = lb_analyse_faces(ev->detector, &ev->frame.luma, &ev->faces, error);
+	if (found != DD_OK)
+	{
+		return found;
+	}
 	if (!lb_plane_resize(&ev->importance, width, height) ||
 	    !lb_plane_resize(&ev->coded, width / LB_CODED_SCALE, height / LB_CODED_SCALE) ||
 	    !lb_plane_resize(&ev->coded_importance, width / LB_CODED_SCALE, height / LB_CODED_SCALE))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the picture's planes could not be sized"));
 	}
 	lb_plane_fill(&ev->importance, LB_BACKGROUND_IMPORTANCE);
 	memset(ev->points, 0, sizeof *ev->points);
@@ -247,18 +207,15 @@ static bool prepare_faces(evaluation* ev)
 	lb_resize_bilinear(&ev->frame.luma, &ev->coded);
 	lb_resize_bilinear(&ev->importance, &ev->coded_importance);
 	lb_coded_geometry(ev->points, ev->coded_points);
-	return true;
+	return DD_OK;
 }
 
 static int32_t evaluate_stills(evaluation* ev)
 {
 	static const dd_string png[] = {DD_STR(".png")};
-	tally lowban_total;
-	tally h264_total;
-	tally offset_total;
-	double lowban_kbit = 0.0;
-	double h264_kbit = 0.0;
-	double offset_kbit = 0.0;
+	lb_score lowban_total;
+	lb_score h264_total;
+	lb_score offset_total;
 	int32_t scored = 0;
 	bool header_printed = false;
 	bool h264_working = true;
@@ -286,12 +243,14 @@ static int32_t evaluate_stills(evaluation* ev)
 		const char* name = ev->stills.items[s].name;
 		dd_error still_error;
 		lb_still_result loaded;
-		tally lowban_scores;
-		tally h264_scores;
-		tally offset_scores;
+		lb_score lowban_scores;
+		lb_score h264_scores;
+		lb_score offset_scores;
 		size_t lowban_bytes;
+		bool h264_scored = false;
 		const lb_plane* shown;
 		memset(&still_error, 0, sizeof still_error);
+		memset(&lowban_scores, 0, sizeof lowban_scores);
 		memset(&h264_scores, 0, sizeof h264_scores);
 		memset(&offset_scores, 0, sizeof offset_scores);
 		loaded = lb_load_still(sample_path(ev, &ev->stills, s), FRAME_WIDTH, FRAME_HEIGHT, &ev->frame, &still_error);
@@ -317,9 +276,10 @@ static int32_t evaluate_stills(evaluation* ev)
 			           "h264_face_offset_kbit,h264_face_offset_psnr,h264_face_offset_face_psnr,"
 			           "h264_face_offset_landmark_error_pct\n");
 		}
-		if (!prepare_faces(ev))
+		memset(&still_error, 0, sizeof still_error);
+		if (prepare_faces(ev, &still_error) != DD_OK)
 		{
-			(void)snprintf(line, sizeof line, "could not decode the low-ban startup for %s\n", name);
+			(void)snprintf(line, sizeof line, "could not score %s: %s\n", name, still_error.text);
 			print_line(line);
 			continue;
 		}
@@ -329,7 +289,7 @@ static int32_t evaluate_stills(evaluation* ev)
 		lb_packet_reset(&ev->packet);
 		shown = NULL;
 		if (lb_wire_encode(wire, &ev->coded, &ev->coded_importance, ev->coded_points, true, 0, LB_STARTUP_QUALITY,
-		                   &ev->packet) &&
+		                   &ev->packet, &still_error) == DD_OK &&
 		    lb_wire_decode(wire, lb_bytes_view(&ev->packet.bytes), &ev->decoded))
 		{
 			shown = lb_wire_shown(wire);
@@ -341,14 +301,16 @@ static int32_t evaluate_stills(evaluation* ev)
 			continue;
 		}
 		lowban_bytes = ev->packet.bytes.len;
-		if (!score_still(ev, &ev->lowban_picture, &lowban_scores))
+		if (score_still(ev, &ev->lowban_picture, (double)lowban_bytes * 8.0 / 1000.0, &lowban_scores, &still_error) !=
+		    DD_OK)
 		{
-			(void)snprintf(line, sizeof line, "could not decode the low-ban startup for %s\n", name);
+			(void)snprintf(line, sizeof line, "could not score %s: %s\n", name, still_error.text);
 			print_line(line);
 			continue;
 		}
 
-		/* H.264 gets the same total, landmarks included, since it has no landmarks to send. */
+		/* H.264 gets the same total, landmarks included, since it has no landmarks to send. A still is scored for H.264
+		   only when all of its pictures are, so each column's means cover the same stills. */
 		lb_bytes_clear(&ev->h264_bytes);
 		lb_bytes_clear(&ev->offset_bytes);
 		if (h264_working)
@@ -357,8 +319,19 @@ static int32_t evaluate_stills(evaluation* ev)
 			    h264_still(ev, LB_BASELINE_FACE_OFFSET, lowban_bytes, &ev->offset_bytes, &ev->offset_picture,
 			               &h264_error))
 			{
-				(void)score_still(ev, &ev->h264_picture, &h264_scores);
-				(void)score_still(ev, &ev->offset_picture, &offset_scores);
+				const dd_status uniform = score_still(ev, &ev->h264_picture, (double)ev->h264_bytes.len * 8.0 / 1000.0,
+				                                      &h264_scores, &still_error);
+				const dd_status offset = uniform != DD_OK ? uniform
+				                                          : score_still(ev, &ev->offset_picture,
+				                                                        (double)ev->offset_bytes.len * 8.0 / 1000.0,
+				                                                        &offset_scores, &still_error);
+				if (offset != DD_OK)
+				{
+					(void)snprintf(line, sizeof line, "could not score %s: %s\n", name, still_error.text);
+					print_line(line);
+					continue;
+				}
+				h264_scored = true;
 			}
 			else
 			{
@@ -384,12 +357,12 @@ static int32_t evaluate_stills(evaluation* ev)
 		print_scores(&offset_scores);
 		print_line("\n");
 
-		lowban_kbit += (double)lowban_bytes * 8.0 / 1000.0;
-		h264_kbit += (double)ev->h264_bytes.len * 8.0 / 1000.0;
-		offset_kbit += (double)ev->offset_bytes.len * 8.0 / 1000.0;
-		tally_add_tally(&lowban_total, &lowban_scores);
-		tally_add_tally(&h264_total, &h264_scores);
-		tally_add_tally(&offset_total, &offset_scores);
+		lb_score_join(&lowban_total, &lowban_scores);
+		if (h264_scored)
+		{
+			lb_score_join(&h264_total, &h264_scores);
+			lb_score_join(&offset_total, &offset_scores);
+		}
 		++scored;
 	}
 	lb_wire_destroy(wire);
@@ -398,13 +371,13 @@ static int32_t evaluate_stills(evaluation* ev)
 	{
 		return 1;
 	}
-	(void)snprintf(line, sizeof line, "mean,%d,%.1f", (int)scored, lowban_kbit / scored);
+	(void)snprintf(line, sizeof line, "mean,%d,%.1f", (int)lowban_total.pictures, lb_score_mean_kbit(&lowban_total));
 	print_line(line);
 	print_scores(&lowban_total);
-	(void)snprintf(line, sizeof line, ",%.1f", h264_kbit / scored);
+	(void)snprintf(line, sizeof line, ",%.1f", lb_score_mean_kbit(&h264_total));
 	print_line(line);
 	print_scores(&h264_total);
-	(void)snprintf(line, sizeof line, ",%.1f", offset_kbit / scored);
+	(void)snprintf(line, sizeof line, ",%.1f", lb_score_mean_kbit(&offset_total));
 	print_line(line);
 	print_scores(&offset_total);
 	print_line("\n");
@@ -432,18 +405,24 @@ static void evaluate_clip(evaluation* ev, clip_run* run, const char* name, dd_st
 	dd_error error;
 	lb_session_options offset_options;
 	lb_session_options uniform_options;
-	tally lowban_scores;
-	tally h264_scores;
-	tally uniform_scores;
+	lb_score lowban_scores;
+	lb_score h264_scores;
+	lb_score uniform_scores;
+	/* The session totals as they stood after the last frame scored, so that the rates cover the frames the scores do. */
+	lb_session_totals offset_totals;
+	lb_session_totals uniform_totals;
 	char h264_status[256];
 	char line[LINE_CAP];
-	double first = -1.0;
+	bool has_first = false;
+	double first = 0.0;
 	double last = 0.0;
 	int32_t frames = 0;
 	memset(&error, 0, sizeof error);
 	memset(&lowban_scores, 0, sizeof lowban_scores);
 	memset(&h264_scores, 0, sizeof h264_scores);
 	memset(&uniform_scores, 0, sizeof uniform_scores);
+	memset(&offset_totals, 0, sizeof offset_totals);
+	memset(&uniform_totals, 0, sizeof uniform_totals);
 	h264_status[0] = 0;
 	if (lb_clip_reader_open(path, FRAME_WIDTH, FRAME_HEIGHT, ev->alloc, &reader, &error) != DD_OK)
 	{
@@ -463,30 +442,33 @@ static void evaluate_clip(evaluation* ev, clip_run* run, const char* name, dd_st
 	{
 		double seconds = 0.0;
 		bool ended = false;
+		double at;
 		if (lb_clip_reader_read(reader, &ev->frame, &seconds, &ended, &error) != DD_OK || ended)
 		{
 			break;
 		}
-		if (first < 0.0)
+		if (!has_first)
 		{
 			first = seconds;
+			has_first = true;
 		}
-		last = seconds - first;
-		lb_analyse_faces(ev->detector, &ev->frame.luma, &ev->faces);
-		const bool offset_coded = lb_call_session_process(run->with_offset, &ev->frame, last, &ev->faces, ev->detector,
-		                                                  &offset_options, &run->offset_state);
-		const bool uniform_coded = lb_call_session_process(run->uniform, &ev->frame, last, &ev->faces, ev->detector,
-		                                                   &uniform_options, &run->uniform_state);
-		if (!offset_coded || !uniform_coded)
+		at = seconds - first;
+		/* A frame that cannot be analysed or coded ends the clip: the frames before it are what is scored. */
+		if (lb_analyse_faces(ev->detector, &ev->frame.luma, &ev->faces, &error) != DD_OK ||
+		    lb_call_session_process(run->with_offset, &ev->frame, at, &ev->faces, ev->detector, &offset_options,
+		                            &run->offset_state, &error) != DD_OK ||
+		    lb_call_session_process(run->uniform, &ev->frame, at, &ev->faces, ev->detector, &uniform_options,
+		                            &run->uniform_state, &error) != DD_OK)
 		{
-			/* A frame's figures would be missing from the clip's. */
-			(void)dd_fail(&error, DD_NO_MEMORY, dd_string_cstr("out of memory: a frame could not be coded"));
 			break;
 		}
-		tally_add_view(&lowban_scores, &run->offset_state.lowban);
-		tally_add_view(&h264_scores, &run->offset_state.baseline);
-		tally_add_view(&uniform_scores, &run->uniform_state.baseline);
+		score_view(&lowban_scores, &run->offset_state.lowban);
+		score_view(&h264_scores, &run->offset_state.baseline);
+		score_view(&uniform_scores, &run->uniform_state.baseline);
 		(void)snprintf(h264_status, sizeof h264_status, "%s", run->offset_state.baseline_status);
+		offset_totals = *lb_call_session_totals(run->with_offset);
+		uniform_totals = *lb_call_session_totals(run->uniform);
+		last = at;
 		++frames;
 	}
 	lb_clip_reader_close(reader);
@@ -508,8 +490,8 @@ static void evaluate_clip(evaluation* ev, clip_run* run, const char* name, dd_st
 	{
 		/* Steady rates leave out each wire's startup picture, which is reported on its own. */
 		const double duration = last + 1.0 / LB_PACKET_HZ;
-		const lb_session_totals* sums = lb_call_session_totals(run->with_offset);
-		const lb_session_totals* uniform_sums = lb_call_session_totals(run->uniform);
+		const lb_session_totals* sums = &offset_totals;
+		const lb_session_totals* uniform_sums = &uniform_totals;
 		const double audio = lb_audio_link_kbit_per_second();
 		const double lowban_headers = kbit_per_second((int64_t)sums->lowban_packets * LB_PACKET_HEADER_BYTES, duration);
 		const double h264_headers = kbit_per_second((int64_t)lb_max(0, sums->baseline_frames - 1) *
@@ -524,19 +506,20 @@ static void evaluate_clip(evaluation* ev, clip_run* run, const char* name, dd_st
 		               kbit_per_second(sums->lowban_bytes, duration) + lowban_headers + audio);
 		print_line(line);
 		print_scores(&lowban_scores);
-		(void)snprintf(line, sizeof line, ",%.2f,%d", mean_mouth(&lowban_scores), (int)sums->lowban_warped_packets);
+		(void)snprintf(line, sizeof line, ",%.2f,%d", lb_score_mean_mouth(&lowban_scores),
+		               (int)sums->lowban_warped_packets);
 		print_line(line);
 		(void)snprintf(line, sizeof line, ",%.1f,%.1f,%.1f", (double)sums->baseline_first_frame_bytes * 8.0 / 1000.0,
 		               kbit_per_second(sums->baseline_bytes, duration),
 		               kbit_per_second(sums->baseline_bytes, duration) + h264_headers + audio);
 		print_line(line);
 		print_scores(&h264_scores);
-		(void)snprintf(line, sizeof line, ",%.2f", mean_mouth(&h264_scores));
+		(void)snprintf(line, sizeof line, ",%.2f", lb_score_mean_mouth(&h264_scores));
 		print_line(line);
 		(void)snprintf(line, sizeof line, ",%.1f", kbit_per_second(uniform_sums->baseline_bytes, duration));
 		print_line(line);
 		print_scores(&uniform_scores);
-		(void)snprintf(line, sizeof line, ",%.2f\n", mean_mouth(&uniform_scores));
+		(void)snprintf(line, sizeof line, ",%.2f\n", lb_score_mean_mouth(&uniform_scores));
 		print_line(line);
 	}
 }
@@ -548,9 +531,22 @@ static void evaluate_clips(evaluation* ev)
 	lb_samples recorded;
 	lb_samples streams;
 	clip_run run;
+	char line[LINE_CAP];
 	memset(&run, 0, sizeof run);
 	(void)lb_samples_find_own(ev->alloc, dd_view_string_make(mp4, 1), &recorded);
 	(void)lb_samples_find_own(ev->alloc, dd_view_string_make(y4m, 1), &streams);
+	if (recorded.count != 0 && !lb_mp4_replay_available())
+	{
+		(void)snprintf(line, sizeof line, "%zu MP4 clip%s not scored: MP4 clips replay on Windows only\n",
+		               recorded.count, recorded.count == 1 ? "" : "s");
+		print_line(line);
+		lb_samples_free(&recorded);
+		if (streams.count == 0)
+		{
+			lb_samples_free(&streams);
+			return;
+		}
+	}
 	if (recorded.count == 0 && streams.count == 0)
 	{
 		print_line("no clips in samples/ - record one with the Record clip button, or add a .y4m sequence, "

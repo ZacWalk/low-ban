@@ -32,6 +32,16 @@ typedef struct lb_source_request
 	char path[LB_PATH_CAP]; /* Empty for the camera. */
 } lb_source_request;
 
+/* A newest-wins slot: one value that a producer and a consumer on two threads share under one lock. The producer swaps its
+   value in, which moves the sequence on, and gets back what the slot held to overwrite next, so nothing is copied and
+   nothing queues. A consumer takes the value only when the sequence has moved past the one it last took, so a value that
+   waits is replaced by a newer one, never handed on late. A sequence of zero is an empty slot. */
+typedef struct lb_slot
+{
+	sys_mutex lock;
+	uint64_t sequence;
+} lb_slot;
+
 struct lb_engine
 {
 	const dd_allocator* alloc;
@@ -52,7 +62,7 @@ struct lb_engine
 	sys_queue* retire_queues[1];
 	sys_strand retire_strand;
 	lb_source_request pending;
-	bool retiring;
+	uint32_t retiring; /* atomic: set and cleared by the UI thread, read by any */
 	uint32_t retired;
 
 	uint32_t show_faces;    /* atomic: set by the UI thread, read by the analysis thread once a frame */
@@ -67,20 +77,17 @@ struct lb_engine
 	bool replay;
 	char source_path[LB_PATH_CAP];
 
-	/* The source slot, between the capture thread, which swaps each frame in, and the analysis thread, which swaps
-	   the newest out. Its lock keeps a frame and its count one: the count moves with every frame swapped in. Frames
-	   move whole rather than being shared, and only the swap runs under the lock, so neither side ever waits on the
-	   other's work. */
-	sys_mutex source_lock;
+	/* The source slot, between the capture thread, which swaps each frame in, and the analysis thread, which takes the
+	   newest. Frames move whole rather than being shared, and only the swap runs under the lock, so neither side ever
+	   waits on the other's work. */
+	lb_slot source_slot;
 	lb_frame source;
-	uint64_t source_sequence;
 
 	/* The output slot, between the analysis thread, which swaps each finished result in, and the UI thread, which
-	   copies it out into room it reserved first. Its lock keeps the result and has_output one. The UI thread copies
-	   rather than takes the result, since the window and the agent's tools each keep the one they show. */
-	sys_mutex output_lock;
+	   copies it out into room it reserved first. The UI thread copies rather than takes the result, since the window and
+	   the agent's tools each keep the one they show. */
+	lb_slot output_slot;
 	lb_render_state output;
-	bool has_output;
 
 	/* What the pipeline says, written by any of the three threads and read by the UI thread, a line at a time. */
 	sys_mutex status_lock;
@@ -227,7 +234,7 @@ static void bump(lb_engine* e)
 static void set_status(lb_engine* e, const char* text)
 {
 	sys_mutex_lock_exclusive(&e->status_lock);
-	const bool failed = lb_engine_camera_failed(e);
+	const bool failed = sys_atomic_load_u32(&e->camera_failed) != 0;
 	if (!failed)
 	{
 		copy_into(e->status, sizeof e->status, dd_string_cstr(text));
@@ -243,7 +250,7 @@ static void set_status(lb_engine* e, const char* text)
 static void withdraw_status(lb_engine* e, const char* text)
 {
 	sys_mutex_lock_exclusive(&e->status_lock);
-	const bool withdrawn = !lb_engine_camera_failed(e) && strcmp(e->status, text) == 0;
+	const bool withdrawn = sys_atomic_load_u32(&e->camera_failed) == 0 && strcmp(e->status, text) == 0;
 	if (withdrawn)
 	{
 		e->status[0] = 0;
@@ -277,10 +284,61 @@ static bool stopping(const lb_engine* e)
 	return sys_atomic_load_u32(&e->stopping) != 0;
 }
 
+static bool retiring(const lb_engine* e)
+{
+	return sys_atomic_load_u32(&e->retiring) != 0;
+}
+
+static void signal_stop(lb_engine* e)
+{
+	sys_atomic_store_u32(&e->stopping, 1);
+	sys_event_set(&e->stop_event);
+	sys_event_set(&e->wake);
+}
+
 /* Waits up to ms, or until the threads are asked to end. */
 static void pause_for(lb_engine* e, uint32_t ms)
 {
 	(void)sys_event_wait(&e->stop_event, ms);
+}
+
+/* Swaps the bytes of two values of the same type, size bytes each: a slot's value and the caller's trade places whole. */
+static void swap_bytes(void* a, void* b, size_t size)
+{
+	uint8_t* p = (uint8_t*)a;
+	uint8_t* q = (uint8_t*)b;
+	for (size_t i = 0; i < size; ++i)
+	{
+		const uint8_t t = p[i];
+		p[i] = q[i];
+		q[i] = t;
+	}
+}
+
+/* Swaps value into shared under the slot's lock: value comes back holding what the slot held, for the producer to
+   overwrite next, and the sequence moves on. */
+static void slot_put(lb_slot* slot, void* shared, void* value, size_t size)
+{
+	sys_mutex_lock_exclusive(&slot->lock);
+	swap_bytes(shared, value, size);
+	slot->sequence += 1;
+	sys_mutex_unlock_exclusive(&slot->lock);
+}
+
+/* Swaps shared into held when the slot holds something newer than seen, and moves seen on to it. False, nothing
+   swapped, when the consumer has taken everything there is. */
+static bool slot_take(lb_slot* slot, void* shared, void* held, size_t size, uint64_t* seen)
+{
+	bool fresh;
+	sys_mutex_lock_exclusive(&slot->lock);
+	fresh = slot->sequence != *seen;
+	if (fresh)
+	{
+		swap_bytes(shared, held, size);
+		*seen = slot->sequence;
+	}
+	sys_mutex_unlock_exclusive(&slot->lock);
+	return fresh;
 }
 
 /* Hands a frame to the analysis thread by swapping it into the slot, and wakes it. frame comes back holding whatever
@@ -288,12 +346,7 @@ static void pause_for(lb_engine* e, uint32_t ms)
    overwrite. */
 static void publish(lb_engine* e, lb_frame* frame)
 {
-	sys_mutex_lock_exclusive(&e->source_lock);
-	const lb_frame held = e->source;
-	e->source = *frame;
-	*frame = held;
-	e->source_sequence += 1;
-	sys_mutex_unlock_exclusive(&e->source_lock);
+	slot_put(&e->source_slot, &e->source, frame, sizeof *frame);
 	sys_event_set(&e->wake);
 }
 
@@ -493,6 +546,23 @@ static void cannot_replay(lb_engine* e, const char* name, const char* why)
 	set_status(e, (const char*)text);
 }
 
+/* Either thread's failure ends the whole source: both threads are asked to stop, so a camera is closed rather than
+   left filming with nothing to code its frames, and the reason is said the way the source's own failure would be. */
+static void fail_source(lb_engine* e, const char* why)
+{
+	signal_stop(e);
+	if (e->replay)
+	{
+		char name[NAME_CAP];
+		copy_into(name, sizeof name, sys_path_file_name(dd_string_cstr(e->source_path)));
+		cannot_replay(e, name, why);
+	}
+	else
+	{
+		fail_camera(e, why);
+	}
+}
+
 static void replay_still(lb_engine* e, const char* name)
 {
 	frame_rate rate;
@@ -541,7 +611,8 @@ static void replay_clip(lb_engine* e, const char* name)
 		lb_clip_reader* reader = NULL;
 		dd_error error;
 		const uint64_t started = sys_monotonic_ns();
-		double first = -1.0;
+		bool has_first = false;
+		double first = 0.0;
 		int32_t frames = 0;
 		bool failed = false;
 		memset(&error, 0, sizeof error);
@@ -565,9 +636,10 @@ static void replay_clip(lb_engine* e, const char* name)
 			{
 				break;
 			}
-			if (first < 0.0)
+			if (!has_first)
 			{
 				first = seconds;
+				has_first = true;
 			}
 			due = started + (seconds > first ? (uint64_t)((seconds - first) * 1e9) : 0u);
 			while (!stopping(e) && sys_monotonic_ns() < due)
@@ -591,9 +663,15 @@ static void replay_clip(lb_engine* e, const char* name)
 static void capture_thread(void* ctx)
 {
 	lb_engine* e = (lb_engine*)ctx;
-	const bool media = lb_media_thread_enter();
+	bool media = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
 	sys_thread_set_name(dd_string_cstr("capture"));
-	if (!e->replay)
+	if (lb_media_thread_enter(&media, &error) != DD_OK)
+	{
+		fail_source(e, error.text);
+	}
+	else if (!e->replay)
 	{
 		capture_loop(e);
 	}
@@ -618,6 +696,13 @@ static void capture_thread(void* ctx)
 
 /* ---- The analysis thread --------------------------------------------------------------------------------------- */
 
+/* Says why a picture was not coded. The status stays until a picture codes again, which withdraws it. */
+static void fail_frame(lb_engine* e, char* failed, const char* text)
+{
+	copy_into(failed, LB_STATUS_CAP, dd_string_cstr(text));
+	set_status(e, failed);
+}
+
 /* The H.264 baseline's transforms are COM objects, created and used on this thread only. */
 static void analysis_loop(lb_engine* e)
 {
@@ -629,6 +714,7 @@ static void analysis_loop(lb_engine* e)
 	lb_face_analysis faces;
 	char baseline_status[sizeof state.baseline_status];
 	char said[sizeof state.baseline_status];
+	char failed[LB_STATUS_CAP];
 	uint64_t seen = 0;
 	dd_error error;
 	const uint64_t started = sys_monotonic_ns();
@@ -636,11 +722,12 @@ static void analysis_loop(lb_engine* e)
 	memset(&error, 0, sizeof error);
 	baseline_status[0] = 0;
 	said[0] = 0;
+	failed[0] = 0;
 	if (lb_call_session_create(e->alloc, &session, &error) != DD_OK)
 	{
 		char text[LB_STATUS_CAP];
 		(void)snprintf(text, sizeof text, "the call could not be set up: %s", error.text);
-		set_status(e, text);
+		fail_source(e, text);
 		return;
 	}
 	lb_frame_init(&frame, e->alloc);
@@ -649,20 +736,10 @@ static void analysis_loop(lb_engine* e)
 
 	while (!stopping(e))
 	{
-		bool fresh;
 		bool baseline_changed;
 		double seconds;
-		/* The newest frame is swapped out of the slot, which takes the one this thread finished with in its place. */
-		sys_mutex_lock_exclusive(&e->source_lock);
-		fresh = e->source_sequence != seen;
-		if (fresh)
-		{
-			const lb_frame taken = e->source;
-			e->source = frame;
-			frame = taken;
-			seen = e->source_sequence;
-		}
-		sys_mutex_unlock_exclusive(&e->source_lock);
+		/* The newest frame is taken from the slot, which takes the one this thread finished with in its place. */
+		const bool fresh = slot_take(&e->source_slot, &e->source, &frame, sizeof frame, &seen);
 
 		/* Nothing new until the capture thread publishes a frame, which wakes this one. */
 		if (!fresh)
@@ -675,12 +752,28 @@ static void analysis_loop(lb_engine* e)
 		memset(&faces, 0, sizeof faces);
 		if (sys_atomic_load_u32(&e->show_faces) != 0)
 		{
-			lb_analyse_faces(e->detector, &frame.luma, &faces);
+			const dd_status found = lb_analyse_faces(e->detector, &frame.luma, &faces, &error);
+			if (found != DD_OK)
+			{
+				char text[LB_STATUS_CAP];
+				(void)snprintf(text, sizeof text, "face detection failed, so the picture was not coded: %s",
+				               error.text);
+				fail_frame(e, failed, text);
+				continue;
+			}
 		}
-		if (!lb_yuv_to_bgra(&frame, &state.source_bgra) ||
-		    !lb_call_session_process(session, &frame, seconds, &faces, e->detector, &options, &state))
+		if (!lb_yuv_to_bgra(&frame, &state.source_bgra))
 		{
-			set_status(e, "out of memory: the picture could not be coded");
+			fail_frame(e, failed, "out of memory: the picture could not be converted for display");
+			continue;
+		}
+		const dd_status coded = lb_call_session_process(session, &frame, seconds, &faces, e->detector, &options, &state,
+		                                                &error);
+		if (coded != DD_OK)
+		{
+			char text[LB_STATUS_CAP];
+			(void)snprintf(text, sizeof text, "the picture was not coded: %s", error.text);
+			fail_frame(e, failed, text);
 			continue;
 		}
 
@@ -698,12 +791,12 @@ static void analysis_loop(lb_engine* e)
 		/* The finished result is swapped into the output slot, which gives back the one before it to be written over
 		   next. The picture is there before anything is said about it: camera_start and replay_start answer once
 		   there is a picture or a status, and a status said first would answer for a picture not there yet. */
-		sys_mutex_lock_exclusive(&e->output_lock);
-		const lb_render_state finished = state;
-		state = e->output;
-		e->output = finished;
-		e->has_output = true;
-		sys_mutex_unlock_exclusive(&e->output_lock);
+		slot_put(&e->output_slot, &e->output, &state, sizeof state);
+		if (failed[0] != 0)
+		{
+			withdraw_status(e, failed);
+			failed[0] = 0;
+		}
 
 		if (baseline_changed && baseline_status[0] != 0)
 		{
@@ -724,9 +817,20 @@ static void analysis_loop(lb_engine* e)
 static void analysis_thread(void* ctx)
 {
 	lb_engine* e = (lb_engine*)ctx;
-	const bool media = lb_media_thread_enter();
+	bool media = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
 	sys_thread_set_name(dd_string_cstr("analysis"));
-	analysis_loop(e);
+	if (lb_media_thread_enter(&media, &error) != DD_OK)
+	{
+		char text[LB_STATUS_CAP];
+		(void)snprintf(text, sizeof text, "the call could not be set up: %s", error.text);
+		fail_source(e, text);
+	}
+	else
+	{
+		analysis_loop(e);
+	}
 	if (media)
 	{
 		lb_media_thread_leave();
@@ -787,13 +891,6 @@ dd_status lb_engine_create(sys_tasks* tasks, const dd_allocator* alloc, lb_engin
 	return DD_OK;
 }
 
-static void signal_stop(lb_engine* e)
-{
-	sys_atomic_store_u32(&e->stopping, 1);
-	sys_event_set(&e->stop_event);
-	sys_event_set(&e->wake);
-}
-
 static void join_source(lb_engine* e)
 {
 	/* Both handles are zero when absent or already joined. */
@@ -830,12 +927,12 @@ static void retire_source(void* ctx, dd_view_u8 payload)
 
 static void clear_source(lb_engine* e)
 {
-	sys_mutex_lock_exclusive(&e->output_lock);
-	e->has_output = false;
-	sys_mutex_unlock_exclusive(&e->output_lock);
-	sys_mutex_lock_exclusive(&e->source_lock);
-	e->source_sequence = 0;
-	sys_mutex_unlock_exclusive(&e->source_lock);
+	sys_mutex_lock_exclusive(&e->output_slot.lock);
+	e->output_slot.sequence = 0;
+	sys_mutex_unlock_exclusive(&e->output_slot.lock);
+	sys_mutex_lock_exclusive(&e->source_slot.lock);
+	e->source_slot.sequence = 0;
+	sys_mutex_unlock_exclusive(&e->source_slot.lock);
 	sys_mutex_lock_exclusive(&e->status_lock);
 	e->status[0] = 0;
 	e->replay_name[0] = 0;
@@ -884,11 +981,11 @@ static void begin(lb_engine* e, bool replay, dd_string source, int32_t width, in
 
 void lb_engine_poll(lb_engine* e)
 {
-	if (!e->retiring || sys_atomic_load_u32(&e->retired) == 0)
+	if (!retiring(e) || sys_atomic_load_u32(&e->retired) == 0)
 	{
 		return;
 	}
-	e->retiring = false;
+	sys_atomic_store_u32(&e->retiring, 0);
 	e->capture_running = false;
 	e->analysis_running = false;
 	clear_source(e);
@@ -904,7 +1001,7 @@ static dd_status request_source(lb_engine* e, bool start, dd_string path, int32_
 	{
 		return DD_TOO_LARGE;
 	}
-	if (!e->retiring && (e->capture_running || e->analysis_running))
+	if (!retiring(e) && (e->capture_running || e->analysis_running))
 	{
 		sys_atomic_store_u32(&e->retired, 0);
 		const dd_status status = sys_queue_post(&e->retire_queue, retire_source, e, (dd_view_u8){0});
@@ -912,11 +1009,11 @@ static dd_status request_source(lb_engine* e, bool start, dd_string path, int32_
 		{
 			return status;
 		}
-		e->retiring = true;
+		sys_atomic_store_u32(&e->retiring, 1);
 		signal_stop(e);
 		bump(e);
 	}
-	if (e->retiring)
+	if (retiring(e))
 	{
 		e->pending.start = start;
 		e->pending.width = width;
@@ -951,7 +1048,7 @@ dd_status lb_engine_stop(lb_engine* e)
 
 bool lb_engine_transitioning(const lb_engine* e)
 {
-	return e->retiring;
+	return retiring(e);
 }
 
 void lb_engine_set_show_faces(lb_engine* e, bool show)
@@ -971,23 +1068,23 @@ void lb_engine_set_recording(lb_engine* e, bool on)
 
 bool lb_engine_recording(const lb_engine* e)
 {
-	return !e->retiring && sys_atomic_load_u32(&e->recording) != 0;
+	return !retiring(e) && sys_atomic_load_u32(&e->recording) != 0;
 }
 
 bool lb_engine_filming(const lb_engine* e)
 {
-	return !e->retiring && sys_atomic_load_u32(&e->filming) != 0;
+	return !retiring(e) && sys_atomic_load_u32(&e->filming) != 0;
 }
 
 bool lb_engine_camera_failed(const lb_engine* e)
 {
-	return !e->retiring && sys_atomic_load_u32(&e->camera_failed) != 0;
+	return !retiring(e) && sys_atomic_load_u32(&e->camera_failed) != 0;
 }
 
 dd_string lb_engine_replay_name(lb_engine* e, dd_slice_u8 storage)
 {
 	dd_string name;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return copy_out(sys_path_file_name(dd_string_cstr(e->pending.path)), storage);
 	}
@@ -1000,7 +1097,7 @@ dd_string lb_engine_replay_name(lb_engine* e, dd_slice_u8 storage)
 dd_string lb_engine_status(lb_engine* e, dd_slice_u8 storage)
 {
 	dd_string status;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return dd_string_make(NULL, 0);
 	}
@@ -1010,43 +1107,47 @@ dd_string lb_engine_status(lb_engine* e, dd_slice_u8 storage)
 	return status;
 }
 
-bool lb_engine_latest(lb_engine* e, lb_render_state* out)
+dd_status lb_engine_latest(lb_engine* e, lb_render_state* out)
 {
-	if (e->retiring)
+	if (retiring(e))
 	{
-		return false;
+		return DD_NOT_FOUND;
 	}
 	/* out's room is reserved outside the lock, so the copy under it allocates nothing. A result that outgrows the room
 	   in between, at a new size, is reserved for again; sizes change only at a start, so a third miss is a refusal. */
 	for (int attempt = 0; attempt < 3; ++attempt)
 	{
-		sys_mutex_lock_exclusive(&e->output_lock);
-		const bool has = e->has_output;
+		sys_mutex_lock_exclusive(&e->output_slot.lock);
+		const bool has = e->output_slot.sequence != 0;
 		const lb_render_room room = lb_render_state_room(&e->output);
 		const bool copied = has && lb_render_state_copy_reserved(out, &e->output);
-		sys_mutex_unlock_exclusive(&e->output_lock);
-		if (!has || copied)
+		sys_mutex_unlock_exclusive(&e->output_slot.lock);
+		if (!has)
 		{
-			return copied;
+			return DD_NOT_FOUND;
+		}
+		if (copied)
+		{
+			return DD_OK;
 		}
 		if (!lb_render_state_reserve(out, room))
 		{
-			return false;
+			return DD_NO_MEMORY;
 		}
 	}
-	return false;
+	return DD_NO_MEMORY;
 }
 
 bool lb_engine_has_output(lb_engine* e)
 {
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return false;
 	}
 	bool has;
-	sys_mutex_lock_exclusive(&e->output_lock);
-	has = e->has_output;
-	sys_mutex_unlock_exclusive(&e->output_lock);
+	sys_mutex_lock_exclusive(&e->output_slot.lock);
+	has = e->output_slot.sequence != 0;
+	sys_mutex_unlock_exclusive(&e->output_slot.lock);
 	return has;
 }
 
@@ -1060,7 +1161,7 @@ uint64_t lb_engine_generation(const lb_engine* e)
 double lb_engine_source_fps(lb_engine* e)
 {
 	double fps = 0.0;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return 0.0;
 	}
@@ -1073,7 +1174,7 @@ double lb_engine_source_fps(lb_engine* e)
 double lb_engine_processed_fps(lb_engine* e)
 {
 	double fps = 0.0;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return 0.0;
 	}

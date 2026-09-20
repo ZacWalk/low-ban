@@ -67,14 +67,15 @@ typedef struct lb_face_analysis
 	int32_t confidence;
 } lb_face_analysis;
 
-/* Fills out, overwritten, from luma. */
-void lb_analyse_faces(lb_face_detector* detector, const lb_plane* luma, lb_face_analysis* out);
+/* Fills out, overwritten, from luma. A detection that fails is its status, and out is then left as it was. */
+dd_status lb_analyse_faces(lb_face_detector* detector, const lb_plane* luma, lb_face_analysis* out, dd_error* error);
 
-/* The five landmarks found again in a received picture against the source's, averaged over the faces, into error. A
-   face the detector cannot find where the source has it counts as a whole eye spacing out; faces under
-   lb_min_scored_eye_spacing are left out. False, leaving error alone, when there is nothing to measure. */
-bool lb_measure_expression(lb_face_detector* detector, const lb_plane* picture, const lb_face_analysis* faces,
-                           lb_landmark_error* error);
+/* The five landmarks found again in a received picture against the source's, averaged over the faces, into expression.
+   A face the detector cannot find where the source has it counts as a whole eye spacing out; faces under
+   lb_min_scored_eye_spacing are left out. *measured says whether there was anything to measure: an empty picture or no
+   face large enough measures nothing, and DD_OK. A detection that fails is its status, not a measurement. */
+dd_status lb_measure_expression(lb_face_detector* detector, const lb_plane* picture, const lb_face_analysis* faces,
+                                lb_landmark_error* expression, bool* measured, dd_error* error);
 
 typedef struct lb_receiver_view
 {
@@ -157,10 +158,13 @@ void lb_call_session_destroy(lb_call_session* s);
 void lb_call_session_reset(lb_call_session* s);
 
 /* Runs the clock if it is due at seconds, then fills state with what both receivers show. measure, when it is not
-   null, finds the landmarks again in the received pictures. False when memory ran out; a packet a receiver could not
-   take starts its wire over from a keyframe on the next tick. state's source_bgra is the caller's, and left alone. */
-bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double seconds, const lb_face_analysis* faces,
-                             lb_face_detector* measure, const lb_session_options* options, lb_render_state* state);
+   null, finds the landmarks again in the received pictures. DD_NO_MEMORY when an allocator refused, and a detection that
+   fails is its status: error says which, and state is then not what the tick would have shown, so it is not published.
+   A packet a receiver could not take starts its wire over from a keyframe on the next tick. state's source_bgra is the
+   caller's, and left alone. */
+dd_status lb_call_session_process(lb_call_session* s, const lb_frame* frame, double seconds,
+                                  const lb_face_analysis* faces, lb_face_detector* measure,
+                                  const lb_session_options* options, lb_render_state* state, dd_error* error);
 
 const lb_session_totals* lb_call_session_totals(const lb_call_session* s);
 

@@ -27,6 +27,7 @@ recognition, so SFace is never fetched.
 | `baseline_win.c` | The H.264 baseline through Media Foundation, and its probe; `baseline_none.c` where it never opens |
 | `capture.c` | Stills, YUV4MPEG2 replay, the conversion and framing every backend shares, the console modes' thread |
 | `capture_win.c`, `capture_linux.c`, `capture_macos.m` | The camera through Media Foundation, V4L2 and AVFoundation |
+| `clip_posix.c` | Linux and macOS clip handling: YUV4MPEG2 replay, no recording |
 | `image.c` | Planes, frames and byte buffers, the types everything downstream works on, and their pixel operations |
 | `samples.c`, `mode.c` | The files in `samples/`, sorted by name; the command line's modes |
 | `main.c`, `views.c` | The application's state, commands and timer; the one view: a command bar, three panes, a status line |
@@ -41,7 +42,7 @@ The application provides the allocator, and every plane, frame, packet, wire, se
 | Owner | Holds | Lives |
 | --- | --- | --- |
 | `app` (`main.c`) | The engine, the result shown and its generation, the panes' pictures and textures, and the scheduler for shutdown and evaluation | The run; the UI thread owns requests |
-| `struct lb_engine` | One block: the detector, both threads, their events and flags, and three slots under three locks | `lb_engine_create` to `lb_engine_destroy` |
+| `struct lb_engine` | One block: the detector, both threads, their events and flags, two `lb_slot`s (the source and the output) each under its own lock, and the status under another | `lb_engine_create` to `lb_engine_destroy` |
 | `lb_call_session` | One block: the clock, the landmark filter, the low-ban wire and its packet, the token bucket, the quality, the rate rings, the H.264 wire, scratch planes | Made by the analysis thread or the evaluation; reset when the size or an option changes |
 | `lb_wire` | Each end's state twice, current and next, and a scratch arena | The session's |
 | `lb_face_detector` | One block: libmug's network and detector, a growable scratch arena, the detections | The engine's or the evaluation's; one thread at a time |
@@ -52,9 +53,11 @@ The application provides the allocator, and every plane, frame, packet, wire, se
 - **One block an instance.** Each is allocated whole and freed by the code that made it
   ([memory.md](../../dd/docs/memory.md#instances-one-block)). The landmark filter, about 64 KB, lives inside the
   session's block. The detector frees libmug's detector before the network it reads.
-- **Slots swap; copies reserve outside the lock.** A frame and a finished result move into their slots by swap.
-  `lb_engine_latest` copies the latest pictures under `output_lock` only if the destination already has room.
-  Otherwise it reads the required sizes, releases the lock, reserves room and retries the copy.
+- **Slots swap; copies reserve outside the lock.** One `lb_slot` helper serves both slots: `slot_put` swaps a value in
+  and `slot_take` swaps the newest out, so a value that waits is replaced, never handed on late. `lb_engine_latest`
+  copies the latest pictures under the output slot's lock only if the destination already has room. Otherwise it reads
+  the required sizes, releases the lock, reserves room and retries; a third miss is DD_NO_MEMORY. It answers
+  DD_NOT_FOUND only before a result has been published, so a refused copy is never mistaken for no picture.
 - **A packet commits by swap.** A wire codes or decodes each packet into its next side, and swaps it in only when the
   packet is sent, or decoded whole; a packet the decoder rejects changes nothing. Its scratch arena is marked before
   each packet and restored after it ([memory.md](../../dd/docs/memory.md#arenas-scratch)).
@@ -74,17 +77,19 @@ The console modes run on a fresh thread through `lb_run_on_mta`, since the main 
 - **Dedicated threads.** The capture and analysis threads are the engine's own `sys_thread`s, not pool work
   ([threads.md](../../dd/docs/threads.md#where-work-runs)): the capture loop is real time, and on Windows each enters
   COM's multithreaded apartment, which Media Foundation's synchronous reader and the H.264 transforms ask of the thread
-  that drives them. `lb_media_thread_enter` does nothing on Linux and macOS. `begin` sets the new source after the old
+  that drives them. A thread already in another apartment is used as it is; any other failure to enter fails the
+  source. `lb_media_thread_enter` does nothing on Linux and macOS. `begin` sets the new source after the old
   one has fully retired, and starts the analysis thread, then capture. Shutdown and evaluation use separate serial
   strands on a two-worker scheduler so cancelling evaluation does not hold up source teardown.
 - **Latest slots, not posts.** Frames and results cross through slots where the newest wins
-  ([memory.md](../../dd/docs/memory.md#hand-offs)). `publish` swaps a frame into the source slot under `source_lock`,
-  counts it and sets `wake`, and the capture thread reads its next frame over the one it gets back; the analysis
-  thread swaps the newest out when the count has moved, leaving the one it finished with, and otherwise waits on
-  `wake`. A frame that arrives while the analysis thread is busy replaces the one waiting, so the call runs at the
-  analysis thread's pace and never queues. A still is copied into a frame of its own each tick, and a refused copy
-  sets the status. Each finished `lb_render_state` is swapped into the output slot under `output_lock`, and the one
-  it replaces is written over next; the status, the replay's name and the two frame rates sit under `status_lock`.
+  ([memory.md](../../dd/docs/memory.md#hand-offs)). `publish` puts a frame into the source slot and sets `wake`, and the
+  capture thread reads its next frame over the one the slot gives back; the analysis thread takes the newest out when the
+  count has moved, leaving the one it finished with, and otherwise waits on `wake`. A frame that arrives while the analysis
+  thread is busy replaces the one waiting, so the call runs at the analysis thread's pace and never queues. A still is
+  copied into a frame of its own each tick, and a refused copy sets the status. Each finished `lb_render_state` is put
+  into the output slot, and the one it replaces is written over next; the status, the replay's name and the two frame
+  rates sit under `status_lock`. A frame whose face detection or coding fails is not published: its reason is the status
+  until a frame codes again, so a failed detector never publishes a picture with no faces.
 - **Currency by generation.** The engine's generation moves with every change a pane shows: a result, a status, a
   camera failure, a stop. The UI thread polls rather than being posted to: every `LB_FRAME_MS` its timer runs
   `lb_sync_commands` and `lb_views_refresh`, which copies the output out through `lb_engine_latest` only when the
@@ -97,6 +102,9 @@ The console modes run on a fresh thread through `lb_run_on_mta`, since the main 
   completion. The UI timer clears the old slots and applies only the newest source request. A normal window close
   keeps the window responsive with a closing status until the current source and evaluation have finished. A slow
   driver can delay completion but cannot block the UI loop; there is no forced timeout that abandons a recording.
+  A thread that cannot work - analysis without its call session, either without its apartment - stops both through
+  `fail_source`, so the camera closes rather than filming on unanalysed, and the status says why. `retiring` is
+  atomic: the UI thread sets and clears it, and the media threads' status writers do not consult it.
   If the platform ends the loop directly, final teardown still waits before freeing worker-owned state.
 - **The agent's waits.** `camera_start` and `replay_start` answer through `ui_agent_call_answer_when` once the engine
   has a coded picture or a status, or after 30 s. The analysis thread fills the output slot before it says anything
@@ -207,6 +215,9 @@ differences, from 18 at the start of each packet.
 - **A decode commits whole or not at all**, entropy models included, and the encoder's side commits only when its
   packet is whole and sent. An encode the allocator refuses commits nothing, the macroblocks' ages included, so coding
   the packet again gives the packet an unrefused wire sends.
+- **A warp is never dropped silently.** Both ends make the warp with one helper, `packet_warp`. An encode whose warp the
+  allocator refuses fails with "the warp onto the new landmarks was refused" and commits nothing, and a decoded packet
+  that asks for a warp which moves no face is rejected.
 - **Every packet reaches the decoder.** The wire has no loss recovery: a lost packet leaves the ends apart. The call
   session counts on it: when its decoder refuses a packet, which only an allocator can make it do, the tick reports that
   memory ran out and the next tick starts both ends over from a keyframe. The H.264 baseline closes on a frame either
@@ -268,9 +279,10 @@ thread that opened the wire.
 frame, which no error code reports - GitHub's Windows Server 2025 runners among them. So the first `lb_h264_check`
 starts this executable with `/probe-h264`, which codes and decodes three frames at 320x240 in a child process, in a job
 that ends it with the program; the child has 30 s, and is ended if it hangs. Later calls reuse the answer, and until
-there is one, opening fails with DD_TIMEOUT rather than waiting. It says no only on a crash or a hang, and on Linux and
-macOS, which ship no H.264 codec low-ban drives (`baseline_none.c`); ordinary failures are reported by the call that
-meets them.
+there is one, opening fails with DD_TIMEOUT rather than waiting. A child that cannot be started says nothing about the
+encoder, so it is started again on the next call, three starts in all. It says no only on a crash, a hang or three
+failed starts, and on Linux and macOS, which ship no H.264 codec low-ban drives (`baseline_none.c`); ordinary failures
+are reported by the call that meets them.
 
 ## Capture and platforms
 
@@ -281,13 +293,18 @@ meets them.
 | Recording, MP4 replay | yes | no | no |
 | Stills and `.y4m` replay | yes | yes | yes |
 
-- **Frames** are 640x480 (`LB_VIDEO_WIDTH`, `LB_VIDEO_HEIGHT`) with half-width chroma. A camera or a clip at another
-  size has the middle of its picture, at the capture's shape, scaled to it, as a camera of that shape would frame it.
-  Windows unpacks YUY2 by hand, so it refuses a camera that delivers anything else: a silent substitution would show
-  as noise.
+- **Frames** are 640x480 (`LB_VIDEO_WIDTH`, `LB_VIDEO_HEIGHT`) with half-width chroma. Every source takes one path,
+  `scale_source`: a still is its whole picture, and a camera or a clip its middle at the capture's shape, as a camera of
+  that shape would frame it; the result is scaled to the capture size. A still converts to planes at its own size first,
+  as a camera frame or clip frame does. Windows unpacks YUY2 by hand, so it refuses a camera that delivers anything else:
+  a silent substitution would show as noise. A format the camera changes while it runs is read again, and a query that
+  fails is reported rather than kept.
 - **Replay** shows a still (`.png`, `.jpg`, `.jpeg`), decoded by libdesktop and republished every 1/15 s, or a clip,
-  paced to its timestamps and reopened at its end. A system that cannot decode stills reports
-  `LB_STILL_UNSUPPORTED`.
+  paced to its timestamps and reopened at its end. A malformed, overlong or cut-short frame ends the replay with its
+  reason in the status; only a clean end of file reopens the clip. A system that cannot decode stills reports
+  `LB_STILL_UNSUPPORTED`. A name that is not found where the program runs is looked for in `samples/`, as a plain file
+  name only: one with a folder part, a drive or nothing but dots is refused. An absolute or existing path replays as
+  given.
 - **Recording** writes `samples/clip-<local time>.mp4` at 15 fps on the capture thread. `samples/` is found beside
   `exe/` (`lb_samples_folder`). Git ignores `*.mp4` and `*.y4m` there: a clip shows whoever the camera filmed, and a
   `.y4m` runs to hundreds of megabytes.
@@ -298,22 +315,29 @@ meets them.
 runs on `lb_run_on_mta`'s thread: Media Foundation, `lb_codec_init` and one detector, then the stills, the clips, and
 a trailer of the constants the numbers depend on.
 
-- **Stills** (`.png`, scaled to 640x480) measure one picture. Each is low-ban's startup alone: one keyframe on a fresh
+- **Stills** (`.png`, scaled to 640x480 through the capture's path) measure one picture. Each is low-ban's startup alone: one keyframe on a fresh
   wire, uncapped, at quality 12, from the raw landmarks. H.264 gets the same total, landmarks included, since it has no
   landmarks to send: a binary search over its fixed quantizer, 0 to 51 with a fresh encoder each try, finds the finest
   picture that fits, or the coarsest when none does. It runs uniform, then with the face offset; a `mean` row ends the
-  table. A still's `*_kbit` is a picture's size, not a rate, and a still says nothing about motion.
+  table. A still's `*_kbit` is a picture's size, not a rate, and a still says nothing about motion. A still that cannot be
+  scored, through a detector or coding refusal, is named with its reason and left out of every mean; a still joins the
+  means only when all three of its scores exist, so each column averages the same stills.
 - **Clips** (`.mp4` on Windows, `.y4m` everywhere) play every frame, at the clip's own timestamps, through two
   sessions that differ only in whether H.264 gets the face offset; low-ban runs identically in both. The rates are
   steady rates: each wire's startup picture has a column of its own (`*_startup_kbit`). The link adds 40 bytes of
-  headers to each packet or frame after each wire's first, and the speech allowance.
+  headers to each packet or frame after each wire's first, and the speech allowance. A frame that cannot be analysed or
+  coded ends its clip, and only the frames before it are scored. Where MP4 does not replay, the run says how many `.mp4`
+  clips it did not score, and why.
 - **The trap.** The tables name H.264's columns differently: in stills, `h264_*` is uniform and `h264_face_offset_*`
   has the offset; in clips, `h264_*` has the offset and `h264_uniform_*` is uniform.
 - **What the numbers mean.** `*_psnr` is the luma PSNR of what the receiver shows, at the capture size, and
   `*_face_psnr` weighs each pixel's error by the importance map, so it reads as quality where the faces are. In clips,
   each is the mean over the frames since that receiver first had a picture. `*_landmark_error_pct` and
   `*_mouth_error_pct` are the landmark error, over all five points and over the mouth corners alone, as a percentage
-  of the eye spacing; -1 means no face could be measured. Quote payload, quality and landmark error together.
+  of the eye spacing; -1 means no picture had a measurable face. Each mean divides its own sum by the pictures that sum
+  took, so PSNR, kbit and each landmark error average what they measured. PSNR is capped at 100 dB
+  (`lb_psnr_ceiling_db`): identical pictures, and any error below 1 part in 10^5 of full scale, score the ceiling, so
+  the means stay finite. Quote payload, quality and landmark error together.
 - **The trailer** gives `packet_hz`, `packet_cap_bytes`, `call_kbit_per_second`, `h264_face_offset_active` - whether
   an encoder opened at 320x240 accepts the offset - and `audio_link_allowance_kbit_per_second`.
 - **The exit code** is the stills' alone: 1 when there are no PNG samples, no still scores, or the setup fails; 0 when
@@ -338,10 +362,10 @@ a trailer of the constants the numbers depend on.
 | State and commands | `main.c`: `app`, `lb_sync_commands`, `lb_start_camera`, `app_start`, `app_stop` |
 | The view | `views.c`: `lb_views_open`, `lb_views_refresh` |
 | The agent's tools | `agent.c`: `take_latest`, `tool_codec_metrics`, `tool_evaluate_samples`, `run_evaluation`, `read_evaluation`, `answer_evaluation`, `finish_evaluation`, `lb_agent_stop` |
-| Threads and slots | `engine.c`: `struct lb_engine`, `begin`, `capture_loop`, `replay_still`, `replay_clip`, `record_frame`, `publish`, `analysis_loop`, `retire_source`, `lb_engine_poll`, `lb_engine_latest` |
+| Threads and slots | `engine.c`: `lb_slot`, `slot_put`, `slot_take`, `struct lb_engine`, `begin`, `capture_loop`, `replay_still`, `replay_clip`, `record_frame`, `publish`, `analysis_loop`, `fail_frame`, `retire_source`, `lb_engine_poll`, `lb_engine_latest` |
 | The call | `session.c`: `lb_call_session_process`, `due`, `send_lowban`, `send_baseline`, `receive`, `rate_bits_per_second`, `lb_render_state_reserve`, `lb_render_state_copy_reserved` |
-| Scores | `session.c`: `lb_measure_expression`, `lb_audio_link_kbit_per_second`; `codec_blocks.c`: `lb_measure_quality`; `landmarks.c`: `lb_compare_landmarks` |
-| Packets | `codec_wire.c`: `lb_wire_encode`, `encode_packet`, `encode_geometry`, `warp_improves_prediction`, `commit_ages`, `lb_wire_decode`, `decode_packet`, `lb_wire_in_sync` |
+| Scores | `session.c`: `lb_measure_expression`, `lb_audio_link_kbit_per_second`; `codec_blocks.c`: `lb_measure_quality`; `landmarks.c`: `lb_compare_landmarks`; `score.c`: `lb_score_add`, `lb_score_join` |
+| Packets | `codec_wire.c`: `lb_wire_encode`, `encode_packet`, `packet_warp`, `encode_geometry`, `warp_improves_prediction`, `commit_ages`, `lb_wire_decode`, `decode_packet`, `lb_wire_in_sync` |
 | The competition | `codec_wire.c`: `find_candidates`, `importance_gain`, `rank_records`, `encode_delta_records` |
 | Blocks | `codec_blocks.c`: `lb_codec_init`, `lb_weigh_macroblocks`, `lb_encode_keyframe`, `lb_intra_picture`, `lb_half_pel_build`, `lb_loop_filter` |
 | Range coding | `entropy.c`: `lb_range_encoder` |
@@ -349,6 +373,6 @@ a trailer of the constants the numbers depend on.
 | Faces and importance | `face.c`: `lb_face_detect`, `lb_add_face_importance`, `prior_at`; `landmarks.c`: `lb_landmark_filter_apply` |
 | The prior | `expression_prior.c`: `lb_expression_prior`; `tools/learn_expression_prior.py` |
 | H.264 | `baseline_win.c`: `lb_h264_open`, `lb_h264_encode`, `lb_h264_decode`, `lb_h264_check`, `lb_h264_run_probe` |
-| Capture | `capture_win.c`: `lb_media_thread_enter`, `lb_webcam_open`, `lb_clip_writer_open`, `lb_clip_reader_open`; `capture.c`: `lb_convert_camera_frame`, `lb_load_still`, `lb_y4m_open`, `lb_run_on_mta` |
-| Samples and modes | `samples.c`: `lb_samples_find_own`; `engine.c`: `lb_samples_folder`; `mode.c`: `lb_parse_mode`; `console.c`: `lb_run_console_mode` |
-| The evaluation | `evaluate.c`: `lb_run_sample_evaluation`, `evaluate_stills`, `h264_still`, `prepare_faces`, `evaluate_clips`, `evaluate_clip` |
+| Capture | `capture_win.c`: `lb_media_thread_enter`, `lb_webcam_open`, `lb_clip_writer_open`, `lb_clip_reader_open`; `capture.c`: `scale_source`, `lb_convert_camera_frame`, `lb_load_still`, `lb_y4m_open`, `lb_y4m_read`, `lb_is_mp4`, `lb_run_on_mta` |
+| Samples and modes | `samples.c`: `lb_samples_find_own`, `lb_sample_name_ok`, `lb_samples_resolve`; `engine.c`: `lb_samples_folder`; `mode.c`: `lb_parse_mode`; `console.c`: `lb_run_console_mode` |
+| The evaluation | `evaluate.c`: `lb_run_sample_evaluation`, `score_view`, `score_still`, `evaluate_stills`, `h264_still`, `prepare_faces`, `evaluate_clips`, `evaluate_clip` |

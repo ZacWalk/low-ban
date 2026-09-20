@@ -78,10 +78,15 @@ static bool wide_path(dd_string path, WCHAR* out, int32_t capacity)
 	return true;
 }
 
-bool lb_media_thread_enter(void)
+dd_status lb_media_thread_enter(bool* entered, dd_error* error)
 {
 	const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-	return SUCCEEDED(hr);
+	*entered = SUCCEEDED(hr);
+	if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE)
+	{
+		return DD_OK;
+	}
+	return failure(error, "COM could not be initialised on this thread", hr);
 }
 
 void lb_media_thread_leave(void)
@@ -114,35 +119,56 @@ struct lb_webcam
 	const dd_allocator* alloc;
 	IMFMediaSource* source;
 	IMFSourceReader* reader;
+	/* The size and format asked for, which every frame is delivered at, and the camera's own as it last reported. */
+	int32_t width;
+	int32_t height;
 	UINT32 frame_width;
 	UINT32 frame_height;
 	INT32 frame_stride;
 	GUID subtype;
+	/* Set when the camera says its media type changed; the next read asks for the new format before it decodes. */
+	bool format_stale;
 };
 
-static bool refresh_format(lb_webcam* camera)
+/* Asks the camera for its current format: its size, its pixel format and its stride. A query that fails is the error
+   that says which, rather than a decode with the format from before. */
+static dd_status refresh_format(lb_webcam* camera, dd_error* error)
 {
 	IMFMediaType* type = NULL;
 	UINT64 size = 0;
+	UINT32 width = 0;
+	UINT32 height = 0;
 	UINT32 stride = 0;
-	if (FAILED(IMFSourceReader_GetCurrentMediaType(camera->reader, first_video_stream, &type)))
+	GUID subtype = GUID_NULL;
+	HRESULT hr = IMFSourceReader_GetCurrentMediaType(camera->reader, first_video_stream, &type);
+	if (FAILED(hr))
 	{
-		return false;
+		return failure(error, "the camera's video format could not be read", hr);
 	}
-	const bool sized = SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &size));
-	if (sized)
+	hr = IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &size);
+	if (SUCCEEDED(hr))
 	{
-		unpack_pair(size, &camera->frame_width, &camera->frame_height);
-		if (FAILED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &camera->subtype)))
-		{
-			camera->subtype = GUID_NULL;
-		}
-		camera->frame_stride = SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride))
-		                           ? (INT32)stride
-		                           : (INT32)camera->frame_width * 2; /* packed YUY2 */
+		hr = IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype);
 	}
+	if (FAILED(hr))
+	{
+		release((IUnknown*)type);
+		return failure(error, "the camera's frame size or pixel format could not be read", hr);
+	}
+	unpack_pair(size, &width, &height);
+	if (width == 0 || height == 0)
+	{
+		release((IUnknown*)type);
+		return dd_fail(error, DD_MALFORMED, dd_string_cstr("the camera reported no frame size"));
+	}
+	camera->frame_width = width;
+	camera->frame_height = height;
+	camera->subtype = subtype;
+	camera->frame_stride = SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride))
+	                           ? (INT32)stride
+	                           : (INT32)camera->frame_width * 2; /* packed YUY2 */
 	release((IUnknown*)type);
-	return sized && camera->frame_width > 0 && camera->frame_height > 0;
+	return DD_OK;
 }
 
 /* The subtype GUID's first four bytes are the FOURCC for the packed video formats. */
@@ -157,6 +183,21 @@ static void format_name(const GUID* subtype, char* name)
 		}
 	}
 	name[4] = '\0';
+}
+
+/* Everything downstream unpacks YUY2 by hand, so a camera delivering anything else fails with that said: a silent
+   substitution would show as noise rather than as a failure. */
+static dd_status require_yuy2(const lb_webcam* camera, dd_error* error)
+{
+	char name[5];
+	char text[96];
+	if (IsEqualGUID(&camera->subtype, &MFVideoFormat_YUY2))
+	{
+		return DD_OK;
+	}
+	format_name(&camera->subtype, name);
+	snprintf(text, sizeof text, "camera delivered %s instead of YUY2", name);
+	return dd_fail(error, DD_UNSUPPORTED, dd_string_cstr(text));
 }
 
 static dd_status read_failure(dd_error* error, HRESULT hr)
@@ -207,8 +248,8 @@ static dd_status open_camera(lb_webcam* camera, int32_t width, int32_t height, d
 {
 	IMFAttributes* attributes = NULL;
 	IMFMediaType* type = NULL;
-	char name[5];
-	char text[96];
+	camera->width = width;
+	camera->height = height;
 	camera->source = activate_first_camera();
 	if (camera->source == NULL)
 	{
@@ -242,20 +283,8 @@ static dd_status open_camera(lb_webcam* camera, int32_t width, int32_t height, d
 		return dd_fail(error, DD_UNSUPPORTED, dd_string_cstr("the camera would not provide YUY2 video"));
 	}
 
-	if (!refresh_format(camera))
-	{
-		return dd_fail(error, DD_UNSUPPORTED, dd_string_cstr("the camera did not report a usable video format"));
-	}
-
-	/* Everything downstream unpacks YUY2 by hand, so a silent substitution would show as noise rather than as a
-	   failure. */
-	if (!IsEqualGUID(&camera->subtype, &MFVideoFormat_YUY2))
-	{
-		format_name(&camera->subtype, name);
-		snprintf(text, sizeof text, "camera delivered %s instead of YUY2", name);
-		return dd_fail(error, DD_UNSUPPORTED, dd_string_cstr(text));
-	}
-	return DD_OK;
+	const dd_status format = refresh_format(camera, error);
+	return format != DD_OK ? format : require_yuy2(camera, error);
 }
 
 dd_status lb_webcam_open(int32_t width, int32_t height, const dd_allocator* alloc, lb_webcam** out, dd_error* error)
@@ -328,7 +357,18 @@ dd_status lb_webcam_read(lb_webcam* camera, lb_frame* frame, bool* got, dd_error
 	}
 	if ((flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED)) != 0)
 	{
-		refresh_format(camera);
+		camera->format_stale = true;
+	}
+	if (camera->format_stale)
+	{
+		const dd_status format = refresh_format(camera, error);
+		const dd_status wanted = format != DD_OK ? format : require_yuy2(camera, error);
+		if (wanted != DD_OK)
+		{
+			release((IUnknown*)sample);
+			return wanted;
+		}
+		camera->format_stale = false;
 	}
 	if (sample == NULL)
 	{
@@ -339,8 +379,10 @@ dd_status lb_webcam_read(lb_webcam* camera, lb_frame* frame, bool* got, dd_error
 	{
 		if (SUCCEEDED(IMFMediaBuffer_Lock(buffer, &bytes, NULL, &length)))
 		{
-			*got = lb_decode_yuy2(frame, dd_view_u8_make(bytes, length), (int32_t)camera->frame_width,
-			                      (int32_t)camera->frame_height, camera->frame_stride);
+			const lb_camera_layout layout = {LB_CAMERA_YUYV, (int32_t)camera->frame_width,
+			                                 (int32_t)camera->frame_height, camera->frame_stride};
+			*got = lb_convert_camera_frame(&layout, dd_view_u8_make(bytes, length), camera->width, camera->height,
+			                               frame);
 			IMFMediaBuffer_Unlock(buffer);
 		}
 		IMFMediaBuffer_Release(buffer);
@@ -389,6 +431,11 @@ struct lb_clip_writer
 };
 
 bool lb_clip_writer_available(void)
+{
+	return true;
+}
+
+bool lb_mp4_replay_available(void)
 {
 	return true;
 }
@@ -732,13 +779,13 @@ dd_status lb_clip_reader_read(lb_clip_reader* clip, lb_frame* frame, double* sec
 		bool decoded = false;
 		if (locked)
 		{
+			const bool yuy2 = IsEqualGUID(&clip->subtype, &MFVideoFormat_YUY2) != 0;
 			const int32_t width = (int32_t)clip->width;
 			const int32_t height = (int32_t)clip->height;
-			const dd_view_u8 view = dd_view_u8_make(bytes, length);
-			const ptrdiff_t stride = clip->stride;
-			decoded = IsEqualGUID(&clip->subtype, &MFVideoFormat_YUY2)
-			              ? lb_decode_yuy2(frame, view, width, height, stride)
-			              : lb_decode_nv12(frame, view, width, height, stride < 0 ? -stride : stride, height);
+			const int32_t stride = (int32_t)clip->stride;
+			const lb_camera_layout layout = {yuy2 ? LB_CAMERA_YUYV : LB_CAMERA_NV12, width, height,
+			                                 !yuy2 && stride < 0 ? -stride : stride};
+			decoded = lb_convert_camera_frame(&layout, dd_view_u8_make(bytes, length), width, height, frame);
 			IMFMediaBuffer_Unlock(buffer);
 		}
 		release((IUnknown*)buffer);

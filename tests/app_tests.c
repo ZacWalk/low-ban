@@ -3,14 +3,19 @@
 
 #include "low_ban_test.h"
 
+#include "capture.h"
+#include "codec.h"
 #include "engine.h"
 #include "mode.h"
+#include "samples.h"
+#include "score.h"
 #include "session.h"
 
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/thread.h"
 #include "libdesktop/sys/time.h"
 
+#include <math.h>
 #include <string.h>
 
 static sys_mutex tally_lock;
@@ -227,7 +232,7 @@ static void status_follows_picture(dd_test* t)
 		       sys_monotonic_ns() < deadline)
 		{
 		}
-		if (!DD_EXPECT(t, lb_engine_latest(engine, &shown)))
+		if (!DD_EXPECT_OK(t, lb_engine_latest(engine, &shown)))
 		{
 			break;
 		}
@@ -252,12 +257,146 @@ static void samples_outside_bundle(dd_test* t)
 	DD_EXPECT_STR(t, "/repo/Contents/MacOS", lb_outside_bundle(dd_string_cstr("/repo/Contents/MacOS")));
 }
 
+/* What the copy of the latest result says: no result yet is DD_NOT_FOUND, and a copy that memory refused is DD_NO_MEMORY,
+   which is never answered as though there were no picture. */
+static void latest_refusal(dd_test* t)
+{
+	uint8_t path_storage[LB_PATH_CAP];
+	const dd_string still = lbt_sample_path(t, "samp01.png", dd_slice_u8_make(path_storage, sizeof path_storage));
+	sys_tasks* tasks = NULL;
+	lb_engine* engine = NULL;
+	lbt_gate refusing = {t->alloc, false};
+	const dd_allocator gated = lbt_gate_allocator(&refusing);
+	lb_render_state shown;
+	if (still.len == 0)
+	{
+		dd_test_skip(t, "samples/samp01.png is not given");
+		return;
+	}
+	if (!create_engine(t, &tasks, &engine))
+	{
+		return;
+	}
+	lb_render_state_init(&shown, &gated);
+	DD_EXPECT_STATUS(t, DD_NOT_FOUND, lb_engine_latest(engine, &shown));
+	DD_EXPECT_OK(t, lb_engine_start_replay(engine, still, 162, 122));
+	DD_EXPECT(t, await_transition(engine));
+	const uint64_t deadline = sys_monotonic_ns() + UINT64_C(10000000000);
+	while (!lb_engine_has_output(engine) && sys_monotonic_ns() < deadline)
+	{
+		sys_sleep_ms(1);
+	}
+	refusing.refuse = true;
+	DD_EXPECT_STATUS(t, DD_NO_MEMORY, lb_engine_latest(engine, &shown));
+	refusing.refuse = false;
+	DD_EXPECT_OK(t, lb_engine_latest(engine, &shown));
+	lb_render_state_free(&shown);
+	DD_EXPECT_OK(t, lb_engine_stop(engine));
+	DD_EXPECT(t, await_transition(engine));
+	destroy_engine(t, tasks, engine);
+}
+
+/* A name looked up in samples/ is a plain file name: one that names a folder, or leaves it, is refused, so a replay can
+   show only what the folder holds. A path that is absolute is not a name in the folder at all. */
+static void samples_resolve(dd_test* t)
+{
+	static const dd_string folder = DD_STR("/repo/exe/../samples");
+	static const char* const refused[] = {"",          ".",          "..",      "../secret.png", "..\\secret.png",
+	                                      "sub/x.png", "sub\\x.png", "C:x.png", "C:\\x.png"};
+	uint8_t storage[256];
+	uint8_t small[16];
+	dd_string path = dd_string_make(NULL, 0);
+	DD_EXPECT_STATUS(t, DD_OK,
+	                 lb_samples_resolve(folder, dd_string_cstr("samp01.png"), dd_slice_u8_make(storage, sizeof storage),
+	                                    &path));
+	DD_EXPECT_STR(t, "/repo/exe/../samples/samp01.png", path);
+	for (size_t i = 0; i < sizeof refused / sizeof refused[0]; ++i)
+	{
+		dd_string none = dd_string_make(NULL, 0);
+		DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
+		                 lb_samples_resolve(folder, dd_string_cstr(refused[i]),
+		                                    dd_slice_u8_make(storage, sizeof storage), &none));
+		DD_EXPECT(t, none.len == 0);
+	}
+	DD_EXPECT_STATUS(t, DD_TOO_LARGE,
+	                 lb_samples_resolve(folder, dd_string_cstr("samp01.png"), dd_slice_u8_make(small, sizeof small),
+	                                    &path));
+	DD_EXPECT(t, lb_path_is_absolute(dd_string_cstr("/x.png")) && lb_path_is_absolute(dd_string_cstr("C:\\x.png")) &&
+	                 !lb_path_is_absolute(dd_string_cstr("x.png")));
+}
+
+/* Clip extensions are matched the way Windows matches them - without regard to case - and only where a name has a dot. */
+static void clip_names(dd_test* t)
+{
+	DD_EXPECT(t, lb_is_mp4(dd_string_cstr("clip.MP4")) && lb_is_y4m(dd_string_cstr("sequence.y4m")) &&
+	                 lb_is_clip(dd_string_cstr("sequence.y4m")));
+	DD_EXPECT(t, !lb_is_mp4(dd_string_cstr(".mp4")) && !lb_is_mp4(dd_string_cstr("folder/.mp4")) &&
+	                 !lb_is_mp4(dd_string_cstr("folder\\.mp4")) && !lb_is_y4m(dd_string_cstr("clip.mp4")));
+}
+
+/* The evaluation's means divide each sum by the pictures that sum took: a picture without a landmark measurement counts in
+   PSNR and not in the landmark error, and identical pictures score the PSNR ceiling, so every mean stays finite. */
+static void score_means(dd_test* t)
+{
+	const lb_reconstruction_quality quality = {0.0, 30.0, 0.0, 28.0};
+	const lb_reconstruction_quality higher = {0.0, 40.0, 0.0, 42.0};
+	const lb_landmark_error error = {0.02, 0.05};
+	lb_score scores;
+	lb_score joined;
+	lb_score empty;
+	lb_plane picture;
+	lb_plane nearly;
+	lb_plane edited;
+	memset(&scores, 0, sizeof scores);
+	memset(&joined, 0, sizeof joined);
+	memset(&empty, 0, sizeof empty);
+	lb_score_add(&scores, quality, 3.0, &error);
+	lb_score_add(&scores, higher, 5.0, NULL);
+	/* both pictures count in PSNR and in the rate, and only the measured one in the landmark error */
+	DD_EXPECT(t, lb_score_mean_psnr(&scores) == 35.0 && lb_score_mean_face_psnr(&scores) == 35.0 &&
+	                 lb_score_mean_kbit(&scores) == 4.0);
+	DD_EXPECT_NEAR(t, 2.0, lb_score_mean_expression(&scores), 1e-9);
+	DD_EXPECT_NEAR(t, 5.0, lb_score_mean_mouth(&scores), 1e-9);
+	lb_score_join(&joined, &scores);
+	lb_score_join(&joined, &scores);
+	DD_EXPECT(t, joined.pictures == 4 && joined.measured == 2 && lb_score_mean_psnr(&joined) == 35.0);
+	DD_EXPECT(t, lb_score_mean_psnr(&empty) == 0.0 && lb_score_mean_expression(&empty) == -1.0);
+
+	lb_plane_init(&picture, t->alloc);
+	lb_plane_init(&nearly, t->alloc);
+	lb_plane_init(&edited, t->alloc);
+	if (DD_EXPECT(t, lbt_textured_scene(&picture, 64, 48)))
+	{
+		const lb_reconstruction_quality same = lb_measure_quality(&picture, &picture, NULL);
+		lb_score identical;
+		memset(&identical, 0, sizeof identical);
+		lb_score_add(&identical, same, 0.0, NULL);
+		DD_EXPECT(t, same.psnr == lb_psnr_ceiling_db && same.weighted_psnr == lb_psnr_ceiling_db &&
+		                 isfinite(lb_score_mean_psnr(&identical)) &&
+		                 lb_score_mean_psnr(&identical) == lb_psnr_ceiling_db);
+	}
+	/* one sample one level off in 512 x 512 is an RMS error of 1/512, about 102 dB, so it is held to the ceiling too */
+	if (DD_EXPECT(t, lbt_textured_scene(&nearly, 512, 512) && lb_plane_copy(&edited, &nearly)))
+	{
+		edited.pixels[0] = edited.pixels[0] < 255 ? (uint8_t)(edited.pixels[0] + 1) : (uint8_t)(edited.pixels[0] - 1);
+		const lb_reconstruction_quality near = lb_measure_quality(&nearly, &edited, NULL);
+		DD_EXPECT(t, near.psnr == lb_psnr_ceiling_db && near.weighted_psnr == lb_psnr_ceiling_db);
+	}
+	lb_plane_free(&picture);
+	lb_plane_free(&nearly);
+	lb_plane_free(&edited);
+}
+
 static const dd_test_case app_cases[] = {
 	{"parse_mode", parse_mode},
 	{"camera_retry", camera_retry},
 	{"source_switch_does_not_wait", source_switch_does_not_wait},
 	{"status_follows_picture", status_follows_picture},
+	{"latest_refusal", latest_refusal},
 	{"samples_outside_bundle", samples_outside_bundle},
+	{"samples_resolve", samples_resolve},
+	{"clip_names", clip_names},
+	{"score_means", score_means},
 };
 
 const dd_test_suite lbt_app_suite = {"app", app_cases, sizeof app_cases / sizeof app_cases[0]};

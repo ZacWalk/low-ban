@@ -57,8 +57,11 @@ dd_status lb_face_detector_create(const dd_allocator* alloc, lb_face_detector** 
 void lb_face_detector_destroy(lb_face_detector* detector);
 
 /* The faces in a frame's luma at video range, left to right then top to bottom: at most LB_MAX_DETECTED, the most
-   confident, written to out. Returns how many; none when the detection fails. */
-int32_t lb_face_detect(lb_face_detector* detector, const lb_plane* luma, lb_detected_face* out);
+   confident, written to out, and how many to *count. A picture with no faces in it has none, and DD_OK. A picture
+   there is no luma to read is DD_INVALID_ARGUMENT, and a detection that fails - its scratch refused, or libmug unable
+   to read the picture - is that status, with out and *count left as they were: a failure is never zero faces. */
+dd_status lb_face_detect(lb_face_detector* detector, const lb_plane* luma, lb_detected_face* out, int32_t* count,
+                         dd_error* error);
 
 /* 0 where a face's appearance is fully predicted by its five landmarks and 255 where it varies most beyond them.
    Generated into expression_prior.c. */

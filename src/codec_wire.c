@@ -1506,11 +1506,32 @@ static bool encode_delta_records(lb_wire* w, const lb_plane* source, const lb_ha
 	return true;
 }
 
+/* The warp a packet asks for, computed the same way at both ends: the face a side holds, moved from the landmarks it was
+   drawn at onto the packet's new ones, into warped. *moved says whether any face moved, which is the only case a packet
+   warps. A refused allocation is an error that says the warp was refused, never a silent skip. */
+static dd_status packet_warp(const wire_side* held, const lb_geometry* next, lb_plane* warped, bool* moved,
+                             dd_error* error)
+{
+	*moved = false;
+	if (!same_layout(&held->geometry, next))
+	{
+		return DD_OK;
+	}
+	if (lb_warp_faces(&held->picture, &held->geometry, next, warped, moved) != DD_OK)
+	{
+		return dd_fail(error, DD_NO_MEMORY,
+		               dd_string_cstr("out of memory: the warp onto the new landmarks was refused"));
+	}
+	return DD_OK;
+}
+
 /* The packet into w->out and w->encoder_next, and the ages it leaves into *ages_left, in arena. Commits nothing.
-   Returns false when an allocator refused; *send is false when there is nothing worth sending. */
-static bool encode_packet(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* faces,
-                          bool force_keyframe, size_t max_packet_bytes, int32_t quality, uint8_t* header,
-                          size_t* header_bytes, lb_packet* packet, bool* send, uint16_t** ages_left, dd_arena* arena)
+   Returns DD_NO_MEMORY, with error saying what was refused, when an allocator refused; *send is false when there is
+   nothing worth sending. */
+static dd_status encode_packet(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* faces,
+                               bool force_keyframe, size_t max_packet_bytes, int32_t quality, uint8_t* header,
+                               size_t* header_bytes, lb_packet* packet, bool* send, uint16_t** ages_left,
+                               dd_arena* arena, dd_error* error)
 {
 	int32_t width = source->width;
 	int32_t height = source->height;
@@ -1525,7 +1546,7 @@ static bool encode_packet(lb_wire* w, const lb_plane* source, const lb_plane* im
 	uint16_t* ages = starting_ages(w, macroblocks, keyframe, arena);
 	if (weights == NULL || ages == NULL)
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the packet's macroblock plan was refused"));
 	}
 	*ages_left = ages;
 
@@ -1553,34 +1574,33 @@ static bool encode_packet(lb_wire* w, const lb_plane* source, const lb_plane* im
 		if (!lb_encode_keyframe(&w->out, &next->models, source, &g, weights, &next->picture, &next->steps, arena) ||
 		    !clear_recent(&next->recent, macroblocks))
 		{
-			return false;
+			return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the keyframe could not be coded"));
 		}
 		packet->keyframe = true;
 		packet->geometry = true;
 		packet->updated_blocks = lb_grid_blocks(&g);
-		return true;
+		return DD_OK;
 	}
 
 	/* New landmarks are always sent. The warp onto them is committed only when it brings the picture closer to the
 	   source. */
 	bool geometry = !lb_geometry_eq(&next->geometry, &encoder->geometry);
 	bool warp = false;
-	if (geometry && same_layout(&encoder->geometry, &next->geometry))
+	if (geometry)
 	{
-		if (lb_warp_faces(&encoder->picture, &encoder->geometry, &next->geometry, &w->warped))
+		bool moved = false;
+		const dd_status status = packet_warp(encoder, &next->geometry, &w->warped, &moved, error);
+		if (status != DD_OK)
 		{
-			warp = warp_improves_prediction(source, &encoder->picture, &w->warped, &g);
+			return status;
 		}
-		else if (lb_plane_empty(&w->warped))
-		{
-			return false;
-		}
+		warp = moved && warp_improves_prediction(source, &encoder->picture, &w->warped, &g);
 	}
 	const lb_plane* base = warp ? &w->warped : &encoder->picture;
 	lb_half_pel planes;
 	if (!lb_half_pel_build(&planes, base, arena))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the reference picture could not be built"));
 	}
 
 	header[0] = (uint8_t)((wire_version << 4) | (geometry ? flag_geometry : 0) | (warp ? flag_warp : 0));
@@ -1595,62 +1615,72 @@ static bool encode_packet(lb_wire* w, const lb_plane* source, const lb_plane* im
 	if (!encode_delta_records(w, source, &planes, &g, weights, ages, *header_bytes, max_packet_bytes, next, packet,
 	                          &any_record, arena))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY,
+		               dd_string_cstr("out of memory: the packet's macroblocks could not be coded"));
 	}
 	/* A packet with neither landmarks nor records is never sent, and leaves nothing but the ages. */
 	if (!geometry && !any_record)
 	{
 		*send = false;
 		packet->updated_blocks = 0;
-		return true;
+		return DD_OK;
 	}
 	packet->geometry = geometry;
 	packet->warped = warp;
-	return true;
+	return DD_OK;
 }
 
-bool lb_wire_encode(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* faces,
-                    bool force_keyframe, size_t max_packet_bytes, int32_t quality, lb_packet* packet)
+dd_status lb_wire_encode(lb_wire* w, const lb_plane* source, const lb_plane* importance, const lb_geometry* faces,
+                         bool force_keyframe, size_t max_packet_bytes, int32_t quality, lb_packet* packet,
+                         dd_error* error)
 {
 	lb_packet_reset(packet);
 	int32_t width = source->width;
 	int32_t height = source->height;
 	if (lb_plane_empty(source) || width <= 0 || height <= 0 || width > max_dimension || height > max_dimension)
 	{
-		return true;
+		return DD_OK;
 	}
 	lb_block_grid g = lb_grid_make(width, height);
 	dd_arena_mark mark;
 	if (!scratch_begin(w, &g, &mark))
 	{
-		return false;
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the packet's scratch was refused"));
 	}
 	uint8_t header[5];
 	size_t header_bytes = 0;
 	bool send = false;
 	uint16_t* ages = NULL;
-	bool ok = encode_packet(w, source, importance, faces, force_keyframe, max_packet_bytes, quality, header,
-	                        &header_bytes, packet, &send, &ages, &w->scratch);
-	if (ok && send)
+	dd_status status = encode_packet(w, source, importance, faces, force_keyframe, max_packet_bytes, quality, header,
+	                                 &header_bytes, packet, &send, &ages, &w->scratch, error);
+	if (status == DD_OK && send)
 	{
-		ok = lb_encoder_finish(&w->out) && lb_bytes_assign(&packet->bytes, dd_view_u8_make(header, header_bytes)) &&
-		     lb_bytes_append(&packet->bytes, lb_bytes_view(&w->out.out));
+		const bool whole = lb_encoder_finish(&w->out) &&
+		                   lb_bytes_assign(&packet->bytes, dd_view_u8_make(header, header_bytes)) &&
+		                   lb_bytes_append(&packet->bytes, lb_bytes_view(&w->out.out));
+		if (!whole)
+		{
+			status = dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the packet's bytes were refused"));
+		}
 	}
 	/* Only once the packet is whole, or known not to be sent, does anything commit: the ages, then the encoder's side.
 	   The ages are in the scratch arena, so they commit before it is restored. */
-	ok = ok && commit_ages(w, ages, (size_t)lb_grid_macroblocks(&g));
-	if (ok && send)
+	if (status == DD_OK && !commit_ages(w, ages, (size_t)lb_grid_macroblocks(&g)))
+	{
+		status = dd_fail(error, DD_NO_MEMORY, dd_string_cstr("out of memory: the macroblock ages were refused"));
+	}
+	if (status == DD_OK && send)
 	{
 		swap_sides(&w->encoder, &w->encoder_next);
 	}
 	dd_arena_restore(&w->scratch, mark);
-	if (!ok || !send)
+	if (status != DD_OK || !send)
 	{
 		bool limited = packet->limited;
 		lb_packet_reset(packet);
-		packet->limited = ok && limited;
+		packet->limited = status == DD_OK && limited;
 	}
-	return ok;
+	return status;
 }
 
 /* The packet into w->decoder_next; false for a packet that is malformed, out of order or truncated, or when an
@@ -1732,8 +1762,9 @@ static bool decode_packet(lb_wire* w, dd_view_u8 bytes, dd_arena* arena)
 	{
 		if (warp)
 		{
-			if (!same_layout(&decoder->geometry, &next->geometry) ||
-			    !lb_warp_faces(&decoder->picture, &decoder->geometry, &next->geometry, &w->warped))
+			/* A packet that asks for a warp must move a face the receiver holds, as the sender's did. */
+			bool moved = false;
+			if (packet_warp(decoder, &next->geometry, &w->warped, &moved, NULL) != DD_OK || !moved)
 			{
 				return false;
 			}

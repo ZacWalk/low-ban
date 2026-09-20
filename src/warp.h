@@ -44,9 +44,11 @@ int32_t lb_delaunay_triangles(const lb_point* points, int32_t count, lb_mesh_tri
 
 /* Moves the faces in reference, drawn at from, to to. Each face is triangulated at its new position and every pixel
    inside the mesh is sampled from the matching triangle at the old position; everything outside every mesh is copied.
-   Faces are paired by index and left alone unless both sides have all five landmarks. Returns false, with out an exact
-   copy of reference, when no face moved (or out's allocator refused, with out empty). */
-bool lb_warp_faces(const lb_plane* reference, const lb_geometry* from, const lb_geometry* to, lb_plane* out);
+   Faces are paired by index and left alone unless both sides have all five landmarks. *moved says whether any face
+   moved: when none did, out is an exact copy of reference. DD_NO_MEMORY when a scratch plane is refused, with out and
+   *moved as they were. */
+dd_status lb_warp_faces(const lb_plane* reference, const lb_geometry* from, const lb_geometry* to, lb_plane* out,
+                        bool* moved);
 
 /* Integer division of every coordinate, rounding towards negative infinity. Transmitted geometry is on a two pixel
    grid, so halving it for the coded picture is exact. out may be geometry. */

@@ -15,9 +15,10 @@ extern "C"
 
 /* Readies the calling thread for media work - on Windows, COM's multithreaded apartment, which Media Foundation's
    synchronous reader and the H.264 baseline's transforms ask of the thread that drives them - and undoes it. Other
-   systems have no apartments: entering always succeeds. Every lb_media_thread_enter that succeeded is paired with one
-   lb_media_thread_leave on the same thread. */
-bool lb_media_thread_enter(void);
+   systems have no apartments: entering always succeeds. A thread already in another apartment is used as it is, and
+   *entered is false; any other failure answers an error, and the thread must do no media work. Every enter that set
+   *entered is paired with one lb_media_thread_leave on the same thread. */
+dd_status lb_media_thread_enter(bool* entered, dd_error* error);
 void lb_media_thread_leave(void);
 bool lb_is_mta_thread(void);
 
@@ -65,9 +66,14 @@ dd_status lb_clip_writer_close(lb_clip_writer* clip, dd_error* error);
    Frames come out at width x height whatever size the clip was recorded at. Linux and macOS open YUV4MPEG2 alone. */
 typedef struct lb_clip_reader lb_clip_reader;
 
+/* Whether this system replays a recorded MP4 clip: Windows does, through Media Foundation. Linux and macOS replay
+   YUV4MPEG2 streams alone, so an MP4 is refused there before anything is opened. */
+bool lb_mp4_replay_available(void);
+
 dd_status lb_clip_reader_open(dd_string path, int32_t width, int32_t height, const dd_allocator* alloc,
                               lb_clip_reader** out, dd_error* error);
-/* DD_OK with *ended true at the end of the clip. */
+/* DD_OK with *ended true at the end of the clip, and DD_MALFORMED, DD_TRUNCATED or DD_IO for a clip that is damaged or
+   cannot be read: a damaged clip never looks like one that has ended. */
 dd_status lb_clip_reader_read(lb_clip_reader* clip, lb_frame* frame, double* seconds, bool* ended, dd_error* error);
 void lb_clip_reader_close(lb_clip_reader* clip);
 
@@ -78,12 +84,11 @@ typedef enum lb_still_result
 	LB_STILL_UNSUPPORTED /* this system cannot decode pictures at all */
 } lb_still_result;
 
-/* A still picture - a PNG in samples/, or anything else the system can decode - scaled to width x height and converted
-   to planes as the camera delivers them: BT.601 at video range, chroma half width. libdesktop decodes it, on any
-   thread, and the whole picture, whatever its shape, is resampled to that size as a camera's frames are, averaging
-   where it shrinks. The frame's allocator holds the decoded picture while it is converted. A picture of more pixels
-   than 8192 x 8192 fails with DD_LIMIT, from its header, before any of it is decoded. error says why a picture was not
-   loaded. */
+/* A still picture - a PNG in samples/, or anything else the system can decode - converted to planes as the camera
+   delivers them (BT.601 at video range, chroma half width) and then scaled, whole, to width x height by the same path
+   every clip and camera frame takes: averaging where it shrinks. libdesktop decodes it, on any thread. A picture of more
+   pixels than 8192 x 8192 fails with DD_LIMIT, from its header, before any of it is decoded. error says why a picture
+   was not loaded. */
 lb_still_result lb_load_still(dd_string path, int32_t width, int32_t height, lb_frame* frame, dd_error* error);
 
 /* How a camera that hands over its own buffers - V4L2, AVFoundation - lays out a frame. */
@@ -102,13 +107,14 @@ typedef struct lb_camera_layout
 } lb_camera_layout;
 
 /* One camera buffer as the frame capture delivers: width x height, chroma half width. A camera that would not deliver
-   that size has the middle of its picture at that shape scaled to it, as a y4m stream is. False when the buffer is too
-   short for its layout, or the frame's allocator refuses. */
+   that size has the middle of its picture at that shape scaled to it, as a y4m stream is. Windows' webcam and recorded
+   MP4 clips come through here too. False when the buffer is too short for its layout, or the frame's allocator refuses. */
 bool lb_convert_camera_frame(const lb_camera_layout* layout, dd_view_u8 bytes, int32_t width, int32_t height,
                              lb_frame* frame);
 
-/* Whether a clip is a YUV4MPEG2 stream, by its extension. */
+/* Whether a clip is a YUV4MPEG2 stream, or an MP4, by its extension. */
 bool lb_is_y4m(dd_string path);
+bool lb_is_mp4(dd_string path);
 
 #ifdef __cplusplus
 }

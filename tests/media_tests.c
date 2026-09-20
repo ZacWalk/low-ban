@@ -90,9 +90,18 @@ static void h264_check(dd_test* t)
 	DD_EXPECT(t, lb_h264_check(false, NULL) == answer);
 }
 
+/* True when this thread entered the media apartment and must leave it; a thread that could not is skipped. */
+static bool enter_media(void)
+{
+	bool entered = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	return lb_media_thread_enter(&entered, &error) == DD_OK && entered;
+}
+
 static void baseline(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	bool started;
 	lb_h264_settings settings;
 	lb_h264_wire* wire = NULL;
@@ -164,7 +173,8 @@ static void baseline(dd_test* t)
 			lbt_synthetic_face(160 + i, 120, 120, i % 10, moved);
 			memset(step_g, 0, sizeof *step_g);
 			(void)lb_geometry_add(step_g, moved, LB_FACE_POINT_COUNT);
-			(void)lb_warp_faces(&scene, rest_g, step_g, &frame);
+			bool warped = false;
+			(void)lb_warp_faces(&scene, rest_g, step_g, &frame, &warped);
 			round_trips = round_trips && !lb_plane_empty(&frame) &&
 			              lb_h264_encode(wire, &frame, &face_box, 1, &bytes, &error) == DD_OK && bytes.len > 0 &&
 			              lb_h264_decode(wire, lb_bytes_view(&bytes), &picture, &error) == DD_OK;
@@ -230,7 +240,7 @@ static void baseline(dd_test* t)
 
 static void clip(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	bool started;
 	uint8_t path_storage[4096];
 	dd_string path;
@@ -446,6 +456,102 @@ static void y4m_too_small(dd_test* t)
 	DD_EXPECT(t, status == DD_UNSUPPORTED && reader == NULL && error.text[0] != '\0');
 }
 
+/* Writes bytes as a YUV4MPEG2 stream, opens it and reads it to its end or to the first status that is not DD_OK: that
+   status, the frames read before it, and whether the stream ended cleanly at its end. */
+typedef struct y4m_outcome
+{
+	dd_status status;
+	int32_t frames;
+	bool ended;
+} y4m_outcome;
+
+static y4m_outcome read_stream(dd_test* t, const char* name, const uint8_t* bytes, size_t len)
+{
+	y4m_outcome out = {DD_OK, 0, false};
+	uint8_t path_storage[4096];
+	const dd_string path = lbt_temp_path(t, name, dd_slice_u8_make(path_storage, sizeof path_storage));
+	lb_clip_reader* reader = NULL;
+	dd_error error;
+	lb_frame frame;
+	FILE* f = path.len != 0 ? dd_test_open((const char*)path.p, "wb") : NULL;
+	memset(&error, 0, sizeof error);
+	lb_frame_init(&frame, t->alloc);
+	if (f == NULL || fwrite(bytes, 1, len, f) != len || fclose(f) != 0)
+	{
+		out.status = DD_IO;
+	}
+	else
+	{
+		out.status = lb_clip_reader_open(path, 32, 24, t->alloc, &reader, &error);
+	}
+	while (out.status == DD_OK && reader != NULL)
+	{
+		double seconds = 0.0;
+		bool ended = false;
+		out.status = lb_clip_reader_read(reader, &frame, &seconds, &ended, &error);
+		if (out.status == DD_OK && ended)
+		{
+			out.ended = true;
+			break;
+		}
+		if (out.status == DD_OK)
+		{
+			++out.frames;
+		}
+	}
+	lb_clip_reader_close(reader);
+	lb_frame_free(&frame);
+	return out;
+}
+
+/* A clip line that is not a frame, a frame line too long to be one, a frame cut short and a header too long are damage:
+   each is refused with its own status and never mistaken for the clip's end. A FRAME line may carry parameters after a
+   space, and a stream that stops between frames ends cleanly. */
+static void y4m_damaged(dd_test* t)
+{
+	static const char header[] = "YUV4MPEG2 W64 H36 F30:1 C420\n";
+	enum
+	{
+		frame_bytes = 64 * 36 + 2 * (32 * 18)
+	};
+	static uint8_t stream[8192];
+	size_t n;
+	y4m_outcome out;
+
+	memcpy(stream, header, sizeof header - 1);
+	n = sizeof header - 1;
+	memcpy(stream + n, "FRAMEX\n", 7);
+	out = read_stream(t, "framex.y4m", stream, n + 7);
+	DD_EXPECT(t, out.status == DD_MALFORMED && !out.ended && out.frames == 0);
+
+	n = sizeof header - 1;
+	memcpy(stream + n, "FRAME ", 6);
+	memset(stream + n + 6, 'a', 1100);
+	stream[n + 6 + 1100] = '\n';
+	out = read_stream(t, "long_frame.y4m", stream, n + 6 + 1100 + 1);
+	DD_EXPECT(t, out.status == DD_MALFORMED && !out.ended && out.frames == 0);
+
+	n = sizeof header - 1;
+	memcpy(stream + n, "FRAME\n", 6);
+	memset(stream + n + 6, 128, 100);
+	out = read_stream(t, "short_frame.y4m", stream, n + 6 + 100);
+	DD_EXPECT(t, out.status == DD_TRUNCATED && !out.ended && out.frames == 0);
+
+	n = sizeof header - 1;
+	memcpy(stream + n, "FRAME Ixyz\n", 11);
+	memset(stream + n + 11, 128, frame_bytes);
+	memcpy(stream + n + 11 + frame_bytes, "FRAME\n", 6);
+	memset(stream + n + 17 + frame_bytes, 128, frame_bytes);
+	out = read_stream(t, "parameters.y4m", stream, n + 17 + 2 * frame_bytes);
+	DD_EXPECT(t, out.status == DD_OK && out.ended && out.frames == 2);
+
+	memcpy(stream, "YUV4MPEG2 ", 10);
+	memset(stream + 10, 'a', 1100);
+	stream[10 + 1100] = '\n';
+	out = read_stream(t, "long_header.y4m", stream, 10 + 1100 + 1);
+	DD_EXPECT(t, out.status == DD_MALFORMED);
+}
+
 /* ---- Stills ------------------------------------------------------------------------------------------------------ */
 
 static void put_u32_be(uint8_t* p, uint32_t v)
@@ -546,7 +652,7 @@ static void still_too_large(dd_test* t)
 /* The call session on synthetic frames and landmarks at a camera's 30 frames a second. */
 static void session(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	const bool started = media ? lb_media_start() : false;
 	lb_plane scene;
 	lb_plane luma;
@@ -590,11 +696,12 @@ static void session(dd_test* t)
 
 			memset(step_g, 0, sizeof *step_g);
 			(void)lb_geometry_add(step_g, faces.faces[0].points, LB_FACE_POINT_COUNT);
-			(void)lb_warp_faces(&scene, rest_g, step_g, &luma);
+			bool warped = false;
+			(void)lb_warp_faces(&scene, rest_g, step_g, &luma, &warped);
 			if (DD_EXPECT(t, !lb_plane_empty(&luma) && lbt_grey_frame(&frame, &luma)))
 			{
-				(void)DD_EXPECT(t, lb_call_session_process(call, &frame, (double)i / 30.0, &faces, NULL, &options,
-				                                           &state));
+				(void)DD_EXPECT_OK(t, lb_call_session_process(call, &frame, (double)i / 30.0, &faces, NULL, &options,
+				                                              &state, NULL));
 			}
 		}
 
@@ -683,7 +790,8 @@ static dd_status refused_call_run(dd_test* t, const dd_allocator* alloc, void* c
 	for (int32_t tick = 0; status == DD_OK && tick < call->ticks; ++tick)
 	{
 		const lb_frame* frame = tick == 0 ? &call->first : &call->second;
-		if (!lb_call_session_process(session, frame, (double)tick / LB_PACKET_HZ, &faces, NULL, &options, &state))
+		if (lb_call_session_process(session, frame, (double)tick / LB_PACKET_HZ, &faces, NULL, &options, &state,
+		                            &error) != DD_OK)
 		{
 			refused_tick = tick;
 		}
@@ -755,7 +863,7 @@ static void session_refused(dd_test* t)
    to open again in. */
 static void session_baseline_refused(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	const bool started = media ? lb_media_start() : false;
 	lb_h264_settings settings = lb_h264_default_settings();
 	settings.width = 160;
@@ -863,6 +971,7 @@ static const dd_test_case media_cases[] = {
 	{"clip", clip},
 	{"y4m", y4m},
 	{"y4m_too_small", y4m_too_small},
+	{"y4m_damaged", y4m_damaged},
 	{"still_too_large", still_too_large},
 	{"session", session},
 	{"session_refused", session_refused},

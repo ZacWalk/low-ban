@@ -68,9 +68,10 @@ dd_string lb_engine_replay_name(lb_engine* engine, dd_slice_u8 storage);
 /* What the pipeline last said, written into storage; empty when it has said nothing. */
 dd_string lb_engine_status(lb_engine* engine, dd_slice_u8 storage);
 
-/* Copies the latest finished result into out, which must have been initialised, growing out's buffers first while
-   the result is not locked; false when there is none yet, or out's room was refused. */
-bool lb_engine_latest(lb_engine* engine, lb_render_state* out);
+/* Copies the latest finished result into out, which must have been initialised. DD_OK when it was copied; DD_NOT_FOUND
+   when there is none yet, or while the source retires; DD_NO_MEMORY when out's room was refused, which is not the same
+   as there being no picture, and what out held stays as it was. */
+dd_status lb_engine_latest(lb_engine* engine, lb_render_state* out);
 /* Whether there is a finished result, without copying it. */
 bool lb_engine_has_output(lb_engine* engine);
 /* Changes whenever there is something new to show: a published result or a new status. The window repaints on a

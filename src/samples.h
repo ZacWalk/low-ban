@@ -42,4 +42,11 @@ bool lb_sample_is_clip(dd_string name);
 /* Whether a path names its place from a root: "/x", "\x" or "C:...". */
 bool lb_path_is_absolute(dd_string path);
 
+/* Whether a name is a plain file name, which is all a name looked up in samples/ may be: not empty, with no folder
+   separator, drive colon, NUL or dot segment, so folder/name never names anything outside the folder. */
+bool lb_sample_name_ok(dd_string name);
+/* folder/name into storage, as path, for a name lb_sample_name_ok accepts. DD_INVALID_ARGUMENT for any other name,
+   DD_NOT_FOUND for no folder, and DD_TOO_LARGE when the path does not fit storage. */
+dd_status lb_samples_resolve(dd_string folder, dd_string name, dd_slice_u8 storage, dd_string* path);
+
 #endif

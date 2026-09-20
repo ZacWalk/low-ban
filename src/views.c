@@ -347,8 +347,15 @@ void lb_views_refresh(const bool force)
 	generation = lb_engine_generation(a->engine);
 	if (force || generation != a->shown_generation)
 	{
+		const dd_status copied = lb_engine_latest(a->engine, &a->shown);
+		/* A copy that memory refused keeps the pictures on screen, and the generation unmoved, so the next refresh asks
+		   again. */
+		if (copied == DD_NO_MEMORY)
+		{
+			return;
+		}
 		a->shown_generation = generation;
-		a->has_shown = lb_engine_latest(a->engine, &a->shown);
+		a->has_shown = copied == DD_OK;
 		if (a->has_shown)
 		{
 			show_picture(&a->pictures[LB_PANE_SOURCE], &a->main.source, a->shown.source_bgra.p, a->shown.width,

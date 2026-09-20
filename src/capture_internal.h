@@ -1,5 +1,4 @@
-/* What capture.c shares with the systems' capture backends, capture_win.c, capture_linux.c and capture_macos.m. Like
-   capture.h, it names no system's API. */
+/* What capture.c shares with the camera and clip backends. Like capture.h, it names no system's API. */
 #ifndef LB_CAPTURE_INTERNAL_H
 #define LB_CAPTURE_INTERNAL_H
 
@@ -29,7 +28,8 @@ typedef struct lb_y4m_stream
 
 dd_status lb_y4m_open(lb_y4m_stream* stream, dd_string path, int32_t width, int32_t height, const dd_allocator* alloc,
                       dd_error* error);
-/* DD_OK with *ended true at the end of the stream. */
+/* DD_OK with *ended true at the end of the stream, and never at a damaged one: a FRAME line that is not one, or longer
+   than a line may be, is DD_MALFORMED; a frame cut short DD_TRUNCATED; a read that fails DD_IO. */
 dd_status lb_y4m_read(lb_y4m_stream* stream, lb_frame* frame, double* seconds, bool* ended, dd_error* error);
 void lb_y4m_close(lb_y4m_stream* stream);
 
