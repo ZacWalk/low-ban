@@ -740,7 +740,7 @@ static void tool_evaluate_samples(void* ctx, ui_agent_call* call)
 		ev->status = DD_OK;
 		sys_atomic_store_u32(&ev->done, 0);
 		sys_atomic_store_u32(&ev->cancel, 0);
-		if (sys_queue_post(&ev->queue, run_evaluation, ev, (dd_view_u8){0}, NULL) != DD_OK)
+		if (sys_queue_post(&ev->queue, run_evaluation, ev, (dd_view_u8){0}) != DD_OK)
 		{
 			ui_agent_result_fail(ui_agent_call_result(call), cstr("The evaluation could not be queued"));
 			return;

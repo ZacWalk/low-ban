@@ -156,7 +156,7 @@ static void source_switch_does_not_wait(dd_test* t)
 		sys_queue_init(&queue, tasks, (sys_task_slice){&slot, 1});
 		if (DD_EXPECT_OK(t, sys_strand_start(tasks, (sys_queue_list){queues, 1}, NULL, &strand)))
 		{
-			if (DD_EXPECT_OK(t, sys_queue_post(&queue, hold_shutdown_worker, &gate, (dd_view_u8){0}, NULL)) &&
+			if (DD_EXPECT_OK(t, sys_queue_post(&queue, hold_shutdown_worker, &gate, (dd_view_u8){0})) &&
 			    DD_EXPECT_OK(t, sys_event_wait(&gate.entered, 3000)))
 			{
 				uint8_t storage[LB_STATUS_CAP];
