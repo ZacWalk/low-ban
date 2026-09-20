@@ -8,6 +8,10 @@ case "$(uname -s)" in
     *) echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
 esac
 
+# The app, inside its bundle on macOS.
+app="./exe/low-ban-64"
+if [ "$os" = macos ]; then app="$app.app/Contents/MacOS/low-ban-64"; fi
+
 usage() {
     cat <<'EOF'
 Usage: ./dd <command> [args...]
@@ -19,7 +23,8 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch low-ban
+  asan          Build Debug with AddressSanitizer (and fatal UBSan on Linux), then run CTest
+  run           Build Release and launch low-ban (CPU default; -gpu or -cpu)
   evaluate      Build Release and score samples/ offline (/evaluate)
   clean         Remove build directories for this OS
   fmt           Run clang-format on repo sources
@@ -53,10 +58,14 @@ case "$cmd" in
     test)         test_cfg debug "$@" && test_cfg release "$@" ;;
     test-debug)   test_cfg debug "$@" ;;
     test-release) test_cfg release "$@" ;;
-    run)          build_cfg release && exec "./exe/low-ban-64" "$@" ;;
-    evaluate)     build_cfg release && exec "./exe/low-ban-64" /evaluate "$@" ;;
-    clean)        rm -rf "build/$os-debug" "build/$os-release" ;;
-    fmt)          find src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.mm' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
+    asan)         test_cfg asan "$@" ;;
+    run)
+        build_cfg release
+        exec "$app" "$@"
+        ;;
+    evaluate)     build_cfg release && exec "$app" /evaluate "$@" ;;
+    clean)        rm -rf "build/$os-debug" "build/$os-release" "build/$os-asan" ;;
+    fmt)          find src tests -type f \( -name '*.h' -o -name '*.c' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
     *)
         echo "Unknown command: $cmd" >&2
         echo "" >&2

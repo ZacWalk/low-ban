@@ -14,7 +14,7 @@ gradient where it happens - the change a feature's move makes to the picture, wh
 codec has to send - and spread over the square: the prior, written as a table of cells for
 low-ban to compile in.
 
-    python tools/learn_expression_prior.py [--cache tmp/expression-prior] [--output src/expression-prior.cpp]
+    python tools/learn_expression_prior.py [--cache tmp/expression-prior] [--output src/expression_prior.c]
 
 Needs numpy and Pillow (tools/requirements.txt). LFW (180 MB) and dlib's model (64 MB) are fetched
 into the cache at their pins on first use. dlib's model was trained on iBUG 300-W, whose licence
@@ -44,14 +44,14 @@ DLIB_URL = ("https://github.com/davisking/dlib-models/raw/{commit}/shape_predict
 DLIB_COMMIT = "6a82ae1d20e9f5ca2a68156344d927da4d4d45e7"
 DLIB_SHA256 = "fbdc2cb80eb9aa7a758672cbfdda32ba6300efe9b6e6c7a299ff7e736b11b92f"  # of the decompressed .dat
 
-# libmug's template: ArcFace's five landmarks in the 112-pixel square SFace crops (libmug/detect.h, template_fit).
+# libmug's template: ArcFace's five landmarks in the 112-pixel square SFace crops (libmug/detect.h, mug_template_fit).
 TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366], [41.5493, 92.3655],
                      [70.7299, 92.2041]])
 EXTENT = 112.0
 CELLS = 28
 
 # dlib's 68 points, by feature. The jaw line frames a face rather than expressing anything, and is the
-# teacher's least certain stretch, so it is left out of the prior as low-ban's old importance map left it out.
+# teacher's least certain stretch, so it is left out of the prior.
 GROUPS = {"brows": range(17, 27), "nose": range(27, 36), "eyes": range(36, 48), "mouth": range(48, 68)}
 EXPRESSIVE = np.arange(17, 68)
 
@@ -351,7 +351,7 @@ def write_table(grid, report, path):
         '#include "face.h"',
         "",
         "// clang-format off",
-        "const uint8_t expression_prior[expression_prior_cells * expression_prior_cells] = {",
+        "const uint8_t lb_expression_prior[LB_EXPRESSION_PRIOR_CELLS * LB_EXPRESSION_PRIOR_CELLS] = {",
     ]
     for row in values:
         lines.append("\t" + "".join(f"{v:3d}," for v in row))
@@ -378,7 +378,7 @@ def write_preview(grid, report, path, scale=8):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cache", type=Path, default=ROOT / "tmp/expression-prior")
-    parser.add_argument("--output", type=Path, default=ROOT / "src/expression-prior.cpp")
+    parser.add_argument("--output", type=Path, default=ROOT / "src/expression_prior.c")
     parser.add_argument("--limit", type=int, default=0, help="stop after this many faces")
     args = parser.parse_args()
 

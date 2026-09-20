@@ -1,198 +1,171 @@
-// One simulated call. The sender analyses each captured frame and two independent wires carry it
-// to two receivers: low-ban, whose packets carry the faces' landmarks and the picture together,
-// and an H.264 baseline held to the same payload rate. Both run on one 15 Hz clock. Everything
-// runs on explicit timestamps, so the live engine and the offline evaluation run exactly the
-// same code.
-#pragma once
+/* One simulated call. The sender analyses each captured frame and two independent wires carry it to two receivers:
+   low-ban, whose packets carry the faces' landmarks and the picture together, and an H.264 baseline held to the same
+   payload rate. Both run on one 15 Hz clock. Everything runs on explicit timestamps, so the live engine and the offline
+   evaluation run exactly the same code. */
+#ifndef LB_SESSION_H
+#define LB_SESSION_H
 
-#include <cstdint>
-#include <deque>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "baseline.h"
 #include "codec.h"
 #include "face.h"
 #include "image.h"
 #include "landmarks.h"
 
-// Pictures are coded at this fraction of the capture size and scaled back up for display.
-// Detection keeps the full capture, where the features are.
-constexpr int coded_scale = 2;
-
-// The call's clock: at most one low-ban packet and one H.264 frame each tick. Recorded clips are
-// written at this rate too.
-constexpr int packet_hz = 15;
-
-// The payload rate both wires are held to: H.264's constant bit rate, and the rate low-ban's
-// packets draw from a token bucket at.
-constexpr int call_kbit_per_second = 20;
-
-// No low-ban packet after the startup keyframe is larger than this, which is also as much as
-// its token bucket can save up: one packet that never needs fragmenting.
-constexpr size_t packet_cap_bytes = 1200;
-
-// Low-ban's quality, the background's quantiser step (codec.h): the startup keyframe codes at
-// the first, and after it the session moves it a step a tick between the other two, coarser
-// while macroblocks worth sending go unsent for want of bytes, finer while bytes go unspent.
-constexpr int startup_quality = 12;
-constexpr int finest_quality = 9;
-constexpr int coarsest_quality = 36;
-
-// The quantiser offset H.264 applies inside the face boxes; six steps halve the quantiser.
-constexpr int baseline_face_offset = -6;
-
-// What a real call also carries, for the link estimate: low-rate speech in 60 ms packets, and
-// IPv4, UDP and RTP headers on every packet of every stream.
-constexpr double speech_kbit_per_second = 6.0;
-constexpr double speech_packet_seconds = 0.06;
-constexpr int packet_header_bytes = 40;
-
-double audio_link_kbit_per_second();
-
-// A box in capture coordinates, at the coded picture's scale.
-rect_i coded_box(const rect_i& box);
-
-// Landmarks in capture coordinates, rounded to the coded picture's pixels: what low-ban sends.
-face_geometry coded_geometry(const face_geometry& faces);
-
-struct face_analysis
+#ifdef __cplusplus
+extern "C"
 {
-	std::vector<rect_i> boxes; // one per face, left to right
-	face_geometry points;      // each face's five landmarks, in the same order
-	int confidence = 0;        // the most confident face's, 0 to 100
+#endif
+
+enum
+{
+	/* Pictures are coded at this fraction of the capture size and scaled back up for display. Faces are found and
+	   mapped at the capture size, from libmug's own reduction of it rather than from the coded picture. */
+	LB_CODED_SCALE = 2,
+	/* The call's clock: at most one low-ban packet and one H.264 frame each tick. Recorded clips are written at this
+	   rate too. */
+	LB_PACKET_HZ = 15,
+	/* The payload rate both wires are held to: H.264's constant bit rate, and the rate low-ban's packets draw from a
+	   token bucket at. */
+	LB_CALL_KBIT_PER_SECOND = 20,
+	/* No low-ban packet after the startup keyframe is larger than this, which is also as much as its token bucket can
+	   save up: one packet that never needs fragmenting. */
+	LB_PACKET_CAP_BYTES = 1200,
+	/* Low-ban's quality, the background's quantiser step (codec.h): the startup keyframe codes at the first, and after
+	   it the session moves it a step a tick between the other two, coarser while macroblocks worth sending go unsent
+	   for want of bytes, finer while bytes go unspent. */
+	LB_STARTUP_QUALITY = 12,
+	LB_FINEST_QUALITY = 9,
+	LB_COARSEST_QUALITY = 36,
+	/* The quantiser offset H.264 applies inside the face boxes; six steps halve the quantiser. */
+	LB_BASELINE_FACE_OFFSET = -6,
+	/* IPv4, UDP and RTP headers, on every packet of every stream. */
+	LB_PACKET_HEADER_BYTES = 40
 };
 
-// The sender's analysis of a frame: the faces in its luma and their landmarks.
-face_analysis analyse_faces(face_detector& detector, const image_u8& luma);
+/* What a real call also carries, for the link estimate: low-rate speech in 60 ms packets. */
+static const double lb_speech_kbit_per_second = 6.0;
+static const double lb_speech_packet_seconds = 0.06;
 
-// The five landmarks found again in a received picture against the source's, averaged over the
-// faces. A face the detector cannot find where it was counts as a whole eye spacing out. Faces
-// whose eyes are closer than min_scored_eye_spacing are left out: too small to carry an
-// expression at the coded size, and the detector finds them only intermittently - a poster on
-// the wall behind a speaker. False when there is nothing to measure.
-constexpr double min_scored_eye_spacing = 24.0;
-bool measure_expression(face_detector& detector, const image_u8& picture, const face_analysis& faces,
-                        landmark_error& error);
+/* Faces whose eyes are closer than this are left out of the expression measure: too small to carry an expression at
+   the coded size, and the detector finds them only intermittently - a poster on the wall behind a speaker. */
+static const double lb_min_scored_eye_spacing = 24.0;
 
-struct receiver_view
+double lb_audio_link_kbit_per_second(void);
+
+/* A box in capture coordinates, at the coded picture's scale. */
+lb_rect lb_coded_box(lb_rect box);
+
+/* Landmarks in capture coordinates, rounded to the coded picture's pixels, into coded (overwritten): what low-ban
+   sends. */
+void lb_coded_geometry(const lb_geometry* faces, lb_geometry* coded);
+
+/* The sender's analysis of a frame: the faces in its luma, left to right, with their landmarks, and the most confident
+   face's confidence, 0 to 100. */
+typedef struct lb_face_analysis
 {
-	image_u8 picture; // what this receiver shows, at the capture size
-	double payload_kbit_per_second = 0.0;
-	double link_kbit_per_second = 0.0;
-	reconstruction_quality quality;
-	landmark_error expression; // landmarks found in `picture` against those found in the source
-	bool expression_measured = false;
-};
+	int32_t count;
+	lb_detected_face faces[LB_MAX_DETECTED];
+	int32_t confidence;
+} lb_face_analysis;
 
-struct render_state
+/* Fills out, overwritten, from luma. */
+void lb_analyse_faces(lb_face_detector* detector, const lb_plane* luma, lb_face_analysis* out);
+
+/* The five landmarks found again in a received picture against the source's, averaged over the faces, into error. A
+   face the detector cannot find where the source has it counts as a whole eye spacing out; faces under
+   lb_min_scored_eye_spacing are left out. False, leaving error alone, when there is nothing to measure. */
+bool lb_measure_expression(lb_face_detector* detector, const lb_plane* picture, const lb_face_analysis* faces,
+                           lb_landmark_error* error);
+
+typedef struct lb_receiver_view
 {
-	std::vector<uint8_t> source_bgra; // panel 1, top-down BGRA
-	std::vector<rect_i> faces;        // detected boxes, in frame coordinates
-	int width = 0;
-	int height = 0;
-	int face_count = 0;
-	int confidence = 0;
+	lb_plane picture; /* what this receiver shows, at the capture size */
+	double payload_kbit_per_second;
+	double link_kbit_per_second;
+	lb_reconstruction_quality quality;
+	lb_landmark_error expression; /* landmarks found in picture against those found in the source */
+	bool expression_measured;
+} lb_receiver_view;
 
-	receiver_view lowban;
-	double lowban_geometry_kbit_per_second = 0.0; // the landmarks' share of the payload
-	int lowban_updated_blocks = 0;
-	int lowban_quality = 0; // the background's quantiser step
-	bool lowban_keyframe = false;
-	bool lowban_warped = false;
-
-	receiver_view baseline;
-	bool baseline_face_offset = false;
-	std::string baseline_status; // why the baseline is missing, when it is
-};
-
-struct session_options
+typedef struct lb_render_state
 {
-	bool baseline_face_offset = true;
-};
+	lb_bytes source_bgra;           /* panel 1, top-down BGRA */
+	lb_rect faces[LB_MAX_DETECTED]; /* detected boxes, in frame coordinates */
+	int32_t face_count;
+	int32_t width;
+	int32_t height;
+	int32_t confidence;
 
-// Totals since the last reset, for the offline evaluation.
-struct session_totals
+	lb_receiver_view lowban;
+	double lowban_geometry_kbit_per_second; /* the landmarks' share of the payload */
+	int32_t lowban_updated_blocks;
+	int32_t lowban_quality; /* the background's quantiser step */
+	bool lowban_keyframe;
+	bool lowban_warped;
+
+	lb_receiver_view baseline;
+	bool baseline_face_offset;
+	char baseline_status[256]; /* why the baseline is missing, when it is; empty otherwise */
+} lb_render_state;
+
+/* Everything zero and empty, its buffers from alloc. */
+void lb_render_state_init(lb_render_state* s, const dd_allocator* alloc);
+
+/* The room a copy of a state needs: its source's bytes and each receiver's pixels. */
+typedef struct lb_render_room
 {
-	int64_t lowban_startup_bytes = 0;
-	int64_t lowban_bytes = 0;          // after the startup keyframe, landmarks included
-	int64_t lowban_geometry_bytes = 0; // the landmarks' share of lowban_bytes
-	size_t lowban_largest_packet = 0;  // after the startup keyframe
-	int lowban_packets = 0;            // after the startup keyframe
-	int lowban_warped_packets = 0;
-	int ticks = 0;
-	int64_t baseline_first_frame_bytes = 0;
-	int64_t baseline_bytes = 0; // after the first frame
-	int baseline_frames = 0;
-};
+	size_t source_bgra;
+	size_t lowban;
+	size_t baseline;
+} lb_render_room;
 
-class call_session
+lb_render_room lb_render_state_room(const lb_render_state* s);
+/* Grows s's buffers to room, keeping what they hold; false when refused, what s holds kept. */
+bool lb_render_state_reserve(lb_render_state* s, lb_render_room room);
+/* dst takes src's values and copies of its pictures, allocating nothing: false, dst as it was, when dst lacks the room
+   lb_render_state_room gives for src. */
+bool lb_render_state_copy_reserved(lb_render_state* dst, const lb_render_state* src);
+void lb_render_state_free(lb_render_state* s);
+
+typedef struct lb_session_options
 {
-public:
-	// Both wires start over from their startup keyframes.
-	void reset();
+	bool baseline_face_offset; /* true by default */
+} lb_session_options;
 
-	// Runs the clock if it is due at `seconds`, then fills `state` with what both receivers
-	// show. `measure` finds the landmarks again in the received pictures; null skips that.
-	void process(const video_frame& frame, double seconds, const face_analysis& faces, face_detector* measure,
-	             const session_options& options, render_state& state);
+/* Totals since the last reset, for the offline evaluation. */
+typedef struct lb_session_totals
+{
+	int64_t lowban_startup_bytes;  /* and any keyframe's that starts the wire over */
+	int64_t lowban_bytes;          /* after the startup keyframe, landmarks included */
+	int64_t lowban_geometry_bytes; /* the landmarks' share of lowban_bytes */
+	size_t lowban_largest_packet;  /* after the startup keyframe */
+	int32_t lowban_packets;        /* after the startup keyframe */
+	int32_t lowban_warped_packets;
+	int32_t ticks;
+	int64_t baseline_first_frame_bytes;
+	int64_t baseline_bytes; /* after the first frame */
+	int32_t baseline_frames;
+} lb_session_totals;
 
-	const session_totals& totals() const { return sums; }
+typedef struct lb_call_session lb_call_session;
 
-private:
-	struct clock
-	{
-		double next = 0.0;
-		bool started = false;
-	};
+/* A session is used by one thread, on which COM and Media Foundation are started where the baseline is Windows'. */
+dd_status lb_call_session_create(const dd_allocator* alloc, lb_call_session** out, dd_error* error);
+/* Null is ignored. */
+void lb_call_session_destroy(lb_call_session* s);
 
-	// Bits over a trailing window. `tick` is the clock's interval, the shortest span a rate
-	// can sensibly be averaged over.
-	class rolling_rate
-	{
-	public:
-		void reset() { entries.clear(); }
-		void add(double seconds, int64_t bits);
-		double bits_per_second(double seconds, double tick);
+/* Both wires start over from their startup keyframes. */
+void lb_call_session_reset(lb_call_session* s);
 
-	private:
-		std::deque<std::pair<double, int64_t>> entries;
-	};
+/* Runs the clock if it is due at seconds, then fills state with what both receivers show. measure, when it is not
+   null, finds the landmarks again in the received pictures. False when memory ran out; a packet a receiver could not
+   take starts its wire over from a keyframe on the next tick. state's source_bgra is the caller's, and left alone. */
+bool lb_call_session_process(lb_call_session* s, const lb_frame* frame, double seconds, const lb_face_analysis* faces,
+                             lb_face_detector* measure, const lb_session_options* options, lb_render_state* state);
 
-	static bool due(clock& schedule, double seconds, double interval);
-	void send_lowban(const image_u8& coded, const image_u8& coded_importance, const face_geometry& faces,
-	                 double seconds);
-	void send_baseline(const image_u8& coded, const face_analysis& faces, double seconds,
-	                   const session_options& options);
+const lb_session_totals* lb_call_session_totals(const lb_call_session* s);
 
-	int frame_width = 0;
-	int frame_height = 0;
-	bool face_offset_option = true;
+#ifdef __cplusplus
+}
+#endif
 
-	clock tick_clock;
-	landmark_filter smoother;
-
-	// Low-ban: one wire object holds both ends, as in-process encoder and decoder.
-	lowban_wire lowban;
-	bool lowban_started = false;
-	double lowban_tokens = 0.0; // bytes the bucket holds
-	int lowban_quality = startup_quality;
-	image_u8 lowban_shown;
-	int lowban_updated_blocks = 0;
-	bool lowban_keyframe = false;
-	bool lowban_warped = false;
-	rolling_rate lowban_rate;
-	rolling_rate lowban_geometry_rate;
-	rolling_rate lowban_header_rate;
-
-	h264_wire baseline;
-	bool baseline_tried = false;
-	std::string baseline_status;
-	image_u8 baseline_decoded;
-	image_u8 baseline_shown;
-	rolling_rate baseline_rate;
-	rolling_rate baseline_header_rate;
-
-	session_totals sums;
-};
+#endif
