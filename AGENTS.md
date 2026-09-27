@@ -82,7 +82,8 @@ All CTests carry `low-ban` and `headless`; use this filter to exclude the app se
 3. Format: `.\dd.ps1 fmt`.
 4. A change that may move a rate, a quality or a landmark error: `.\dd.ps1 evaluate` before and after. A change to
    memory or threads: `.\dd.ps1 asan` and `..\tools\analyze.ps1 -Project low-ban`.
-5. Report commands, failures, H.264 runs or skips, and unchecked platforms (CI runs on Windows only).
+5. Report commands, failures, H.264 runs or skips, and unchecked platforms (CI builds Windows
+   Release only).
 
 ## Documents
 
