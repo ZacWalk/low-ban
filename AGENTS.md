@@ -71,7 +71,8 @@ All CTests carry `low-ban` and `headless`; use this filter to exclude the app se
   columns, a tier, a pinned dependency, or dd.h.
 - **Never:** edit `src/expression_prior.c` by hand; rerun its tool and quote its report (faces, people, the five
   points' share, each feature's share of the rest).
-- **Never:** commit a clip, which shows whoever the camera filmed; keep clips in `samples/`, where git ignores them.
+- **Never:** commit a clip, which shows whoever the camera filmed; they are recorded to the user's Videos
+  folder, and git ignores any copied into `samples/`.
 - **Never:** weaken the H.264 baseline, or show a picture the decoder did not make; improve low-ban's own wire, and
   quote what each wire spent.
 

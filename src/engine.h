@@ -54,7 +54,7 @@ void lb_engine_poll(lb_engine* engine);
 void lb_engine_set_show_faces(lb_engine* engine, bool show);
 bool lb_engine_show_faces(const lb_engine* engine);
 
-/* Records the camera to samples/clip-<time>.mp4 until switched off again; while Windows' H.264 encoder is still being
+/* Records the camera to clip-<time>.mp4 in the clips folder until switched off again; while Windows' H.264 encoder is still being
    tested, from the first frame after it is answered. */
 void lb_engine_set_recording(lb_engine* engine, bool recording);
 bool lb_engine_recording(const lb_engine* engine);
@@ -85,9 +85,12 @@ double lb_engine_processed_fps(lb_engine* engine);
    macOS's <name>.app/Contents/MacOS is, and otherwise the folder itself. A view into folder. */
 dd_string lb_outside_bundle(dd_string folder);
 
-/* The samples folder, beside the folder the executable is in - the stills and clips the evaluation scores, and where
-   the Record clip button saves - written into storage. Empty when the executable's folder cannot be found. */
+/* The samples folder, beside the folder the executable is in - the stills and clips the evaluation scores -
+   written into storage. Empty when the executable's folder cannot be found. */
 dd_string lb_samples_folder(dd_slice_u8 storage);
+/* low-ban in the user's Videos folder, where the Record clip button saves, written into storage. It may not exist yet.
+   Empty when the system names no Videos folder. */
+dd_string lb_clips_folder(dd_slice_u8 storage);
 
 /* Whether a file is replayed as a clip rather than decoded as a still: a YUV4MPEG2 sequence or a recorded MP4. */
 bool lb_is_clip(dd_string path);

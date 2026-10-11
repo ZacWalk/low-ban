@@ -302,11 +302,12 @@ are reported by the call that meets them.
 - **Replay** shows a still (`.png`, `.jpg`, `.jpeg`), decoded by libdesktop and republished every 1/15 s, or a clip,
   paced to its timestamps and reopened at its end. A malformed, overlong or cut-short frame ends the replay with its
   reason in the status; only a clean end of file reopens the clip. A system that cannot decode stills reports
-  `LB_STILL_UNSUPPORTED`. A name that is not found where the program runs is looked for in `samples/`, as a plain file
-  name only: one with a folder part, a drive or nothing but dots is refused. An absolute or existing path replays as
+  `LB_STILL_UNSUPPORTED`. A name that is not found where the program runs is looked for in `samples/` and then in the
+  recorded clips' folder (`lb_samples_lookup`), as a plain file name only: one with a folder part, a drive or nothing but dots is refused. An absolute or existing path replays as
   given.
-- **Recording** writes `samples/clip-<local time>.mp4` at 15 fps on the capture thread. `samples/` is found beside
-  `exe/` (`lb_samples_folder`). Git ignores `*.mp4` and `*.y4m` there: a clip shows whoever the camera filmed, and a
+- **Recording** writes `clip-<local time>.mp4` at 15 fps on the capture thread, to `low-ban` in the user's Videos
+  folder (`lb_clips_folder`). `samples/`, beside `exe/` (`lb_samples_folder`), is what the evaluation scores: copy a
+  clip there to measure it. Git ignores `*.mp4` and `*.y4m` there: a clip shows whoever the camera filmed, and a
   `.y4m` runs to hundreds of megabytes.
 
 ## The evaluation
@@ -374,5 +375,5 @@ a trailer of the constants the numbers depend on.
 | The prior | `expression_prior.c`: `lb_expression_prior`; `tools/learn_expression_prior.py` |
 | H.264 | `baseline_win.c`: `lb_h264_open`, `lb_h264_encode`, `lb_h264_decode`, `lb_h264_check`, `lb_h264_run_probe` |
 | Capture | `capture_win.c`: `lb_media_thread_enter`, `lb_webcam_open`, `lb_clip_writer_open`, `lb_clip_reader_open`; `capture.c`: `scale_source`, `lb_convert_camera_frame`, `lb_load_still`, `lb_y4m_open`, `lb_y4m_read`, `lb_is_mp4`, `lb_run_on_mta` |
-| Samples and modes | `samples.c`: `lb_samples_find_own`, `lb_sample_name_ok`, `lb_samples_resolve`; `engine.c`: `lb_samples_folder`; `mode.c`: `lb_parse_mode`; `console.c`: `lb_run_console_mode` |
+| Samples and modes | `samples.c`: `lb_samples_find_own`, `lb_sample_name_ok`, `lb_samples_resolve`, `lb_samples_lookup`; `engine.c`: `lb_samples_folder`, `lb_clips_folder`; `mode.c`: `lb_parse_mode`; `console.c`: `lb_run_console_mode` |
 | The evaluation | `evaluate.c`: `lb_run_sample_evaluation`, `score_view`, `score_still`, `evaluate_stills`, `h264_still`, `prepare_faces`, `evaluate_clips`, `evaluate_clip` |

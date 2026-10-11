@@ -4,11 +4,13 @@
 
 #include "libdesktop/platform/app.h"
 #include "libdesktop/sys/atomic.h"
+#include "libdesktop/sys/known.h"
 #include "libdesktop/sys/log.h"
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/thread.h"
 #include "libdesktop/sys/time.h"
+#include "libdesktop/sys/transfer.h"
 #include "libdesktop/text/compare.h"
 #include "libdesktop/text/date.h"
 #include "libdesktop/text/strings.h"
@@ -190,17 +192,36 @@ dd_string lb_samples_folder(dd_slice_u8 storage)
 	return dd_string_make(storage.p, (size_t)n);
 }
 
+dd_string lb_clips_folder(dd_slice_u8 storage)
+{
+	uint8_t folder[LB_PATH_CAP];
+	dd_string videos;
+	int n;
+	if (sys_known_folder_path(SYS_KNOWN_VIDEO, dd_slice_u8_make(folder, sizeof folder), &videos, NULL) != DD_OK ||
+	    videos.len == 0 || storage.len == 0)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	n = snprintf((char*)storage.p, storage.len, "%.*s/low-ban", (int)videos.len, (const char*)videos.p);
+	if (n <= 0 || (size_t)n >= storage.len)
+	{
+		storage.p[0] = 0;
+		return dd_string_make(NULL, 0);
+	}
+	return dd_string_make(storage.p, (size_t)n);
+}
+
 bool lb_is_clip(dd_string path)
 {
 	const dd_string extension = sys_path_extension(path);
 	return txt_icmp(extension, dd_string_cstr(".y4m")) == 0 || txt_icmp(extension, dd_string_cstr(".mp4")) == 0;
 }
 
-/* A new samples/clip-<local time>.mp4, beside the pictures the evaluation scores: its path, and its name. */
+/* A new clip-<local time>.mp4 in the clips folder, which is made if need be: its path, and its name. */
 static bool new_clip_path(char* path, size_t path_cap, char* name, size_t name_cap)
 {
 	uint8_t folder_storage[LB_PATH_CAP];
-	const dd_string folder = lb_samples_folder(dd_slice_u8_make(folder_storage, sizeof folder_storage));
+	const dd_string folder = lb_clips_folder(dd_slice_u8_make(folder_storage, sizeof folder_storage));
 	int64_t local = 0;
 	txt_date date;
 	txt_day day;
@@ -209,7 +230,7 @@ static bool new_clip_path(char* path, size_t path_cap, char* name, size_t name_c
 	{
 		return false;
 	}
-	(void)sys_dir_create(folder, NULL);
+	(void)sys_dir_create_chain(folder, NULL);
 	if (sys_utc_to_local(sys_utc_now(), &local) != DD_OK)
 	{
 		local = sys_utc_now();
@@ -373,7 +394,7 @@ static void finish_clip(lb_engine* e, recording* r)
 	memset(&error, 0, sizeof error);
 	if (lb_clip_writer_close(r->clip, &error) == DD_OK)
 	{
-		(void)snprintf(text, sizeof text, "saved samples/%s (%d frames)", r->name, (int)frames);
+		(void)snprintf(text, sizeof text, "saved Videos/low-ban/%s (%d frames)", r->name, (int)frames);
 	}
 	else
 	{
@@ -401,13 +422,13 @@ static void record_frame(lb_engine* e, recording* r, const lb_frame* frame, doub
 		}
 		else
 		{
-			(void)dd_fail(&error, DD_NOT_FOUND, dd_string_cstr("the samples folder could not be found"));
+			(void)dd_fail(&error, DD_NOT_FOUND, dd_string_cstr("the Videos folder could not be found"));
 		}
 		if (status == DD_OK)
 		{
 			r->waiting = false;
 			r->next_frame = seconds;
-			(void)snprintf(text, sizeof text, "recording samples/%s - press Record clip again to stop", r->name);
+			(void)snprintf(text, sizeof text, "recording Videos/low-ban/%s - press Record clip again to stop", r->name);
 			set_status(e, text);
 		}
 		else if (status == DD_TIMEOUT)

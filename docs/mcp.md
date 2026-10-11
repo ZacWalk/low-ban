@@ -54,7 +54,7 @@ automatically; grant `capture` to enable `replay_start`, `camera_start` and
 
 The window's commands run by name through `run_command` or `press`, which need
 `write`. `face_priority` toggles face detection and weighting. `record_clip`
-records the camera to `samples/` while it films, on Windows only. `retry_camera`
+records the camera to `low-ban` in the user's Videos folder while it films, on Windows only. `retry_camera`
 is hidden in a session: `camera_start` starts a camera that failed again.
 
 ## Application tools
@@ -62,7 +62,7 @@ is hidden in a session: `camera_start` starts a camera that failed again.
 | Tool | Tier | Window needed | Purpose |
 |------|------|---------------|---------|
 | `camera_start` | `capture` | Yes | Starts filming from the first camera, or again after it failed, and answers once the first picture is coded or with why the camera cannot film |
-| `replay_start` | `capture` | Yes | Shows a clip (`.y4m`, or `.mp4` on Windows) or a still in place of the camera, from its start again whenever it ends, and answers once its first picture is coded or with why it cannot be played; a relative `path` not found where the program runs is looked for as a plain file name in `samples/` (a name with a folder part, a drive or only dots is refused), and an `.mp4` is refused where MP4 does not replay |
+| `replay_start` | `capture` | Yes | Shows a clip (`.y4m`, or `.mp4` on Windows) or a still in place of the camera, from its start again whenever it ends, and answers once its first picture is coded or with why it cannot be played; a relative `path` not found where the program runs is looked for as a plain file name in `samples/` and then among the recorded clips (a name with a folder part, a drive or only dots is refused), and an `.mp4` is refused where MP4 does not replay |
 | `source_stop` | `read` | Yes | Requests a stop and immediately clears the pictures and metrics. `status` reports when the source is still finishing, including when an open recording is being finalized. |
 | `samples_list` | `read` | No | Lists the stills (`.png`, `.jpg`, `.jpeg`) and clips (`.y4m`, `.mp4`) in `samples/` as `{folder, samples, mp4_replay}`, each sample with its `name`, `path`, `kind` (`still` or `clip`), `bytes` and `playable`; `mp4_replay` says whether MP4 clips replay on this system at all (Windows only) |
 | `codec_metrics` | `read` | Yes | The latest coded frame (`has_frame`): source and processed frame rates, the face count, confidence and boxes; for each receiver its payload and link kbit/s, PSNR, face PSNR and landmark error; low-ban's geometry kbit/s, `packet_kind` (`startup_keyframe`, `warped_face` or `delta`), updated blocks and background quantiser; H.264's availability, status and face offset. A frame that cannot be copied for lack of memory fails the call and asks for another try, rather than reporting no frame |

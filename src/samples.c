@@ -229,3 +229,22 @@ dd_status lb_samples_resolve(dd_string folder, dd_string name, dd_slice_u8 stora
 	*path = dd_string_make(storage.p, n);
 	return DD_OK;
 }
+
+dd_status lb_samples_lookup(dd_view_string folders, dd_string name, dd_slice_u8 storage, dd_string* path)
+{
+	for (size_t i = 0; i < folders.len; ++i)
+	{
+		sys_file_info info;
+		const dd_status status = lb_samples_resolve(folders.p[i], name, storage, path);
+		if (status == DD_INVALID_ARGUMENT)
+		{
+			return status;
+		}
+		if (status == DD_OK && sys_path_info(*path, &info, NULL) == DD_OK && info.kind == SYS_KIND_FILE)
+		{
+			return DD_OK;
+		}
+	}
+	*path = dd_string_make(NULL, 0);
+	return DD_NOT_FOUND;
+}

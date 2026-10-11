@@ -48,5 +48,8 @@ bool lb_sample_name_ok(dd_string name);
 /* folder/name into storage, as path, for a name lb_sample_name_ok accepts. DD_INVALID_ARGUMENT for any other name,
    DD_NOT_FOUND for no folder, and DD_TOO_LARGE when the path does not fit storage. */
 dd_status lb_samples_resolve(dd_string folder, dd_string name, dd_slice_u8 storage, dd_string* path);
+/* The first of folders that holds a file of that name, as lb_samples_resolve writes it. DD_INVALID_ARGUMENT for a name
+   it refuses, and DD_NOT_FOUND when no folder holds the file. */
+dd_status lb_samples_lookup(dd_view_string folders, dd_string name, dd_slice_u8 storage, dd_string* path);
 
 #endif

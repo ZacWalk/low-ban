@@ -259,24 +259,27 @@ static void tool_replay_start(void* ctx, ui_agent_call* call)
 	lb_app* a = lb_app_state();
 	ui_agent_result* r = ui_agent_call_result(call);
 	const dd_string given = ui_agent_arg_text(call, cstr("path"), dd_string_make(NULL, 0));
-	uint8_t folder_storage[LB_PATH_CAP];
+	uint8_t samples_storage[LB_PATH_CAP];
+	uint8_t clips_storage[LB_PATH_CAP];
 	uint8_t path_storage[LB_PATH_CAP];
 	dd_string source = given;
 	dd_string name;
 	char line[LB_PATH_CAP + 96];
 	(void)ctx;
-	/* A name that is not found where the program runs is looked for in samples/, as a plain file name there and never
-	   as a path that leaves that folder. */
+	/* A name that is not found where the program runs is looked for in samples/ and then among the recorded clips, as a
+	   plain file name there and never as a path that leaves those folders. */
 	if (!lb_path_is_absolute(given) && !exists(given))
 	{
-		const dd_string folder = lb_samples_folder(dd_slice_u8_make(folder_storage, sizeof folder_storage));
-		const dd_status resolved = lb_samples_resolve(folder, given,
-		                                              dd_slice_u8_make(path_storage, sizeof path_storage), &source);
+		const dd_string folders[] = {lb_samples_folder(dd_slice_u8_make(samples_storage, sizeof samples_storage)),
+		                             lb_clips_folder(dd_slice_u8_make(clips_storage, sizeof clips_storage))};
+		const dd_status resolved = lb_samples_lookup(dd_view_string_make(folders, 2), given,
+		                                             dd_slice_u8_make(path_storage, sizeof path_storage), &source);
 		if (resolved == DD_INVALID_ARGUMENT && given.len != 0)
 		{
-			(void)snprintf(line, sizeof line,
-			               "%.*s is not a plain file name in samples/: it names a folder or leaves it", (int)given.len,
-			               (const char*)given.p);
+			(void)
+				snprintf(line, sizeof line,
+			             "%.*s is not a plain file name in samples/ or Videos/low-ban: it names a folder or leaves it",
+			             (int)given.len, (const char*)given.p);
 			ui_agent_result_fail(r, cstr(line));
 			return;
 		}
@@ -801,10 +804,12 @@ static const ui_agent_tool tools[] = {
 		 "Shows a clip - a .y4m sequence, or on Windows a recorded .mp4 - or a still picture in place "
 		 "of the camera, which stays off, from its start again whenever it ends, and answers once its "
 		 "first picture has been coded or with why it cannot be played. A path that is not found is "
-		 "looked for by its file name in samples/, and an MP4 is replayed on Windows only."),
-     .input_schema = DD_STR("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The "
-                            "clip or picture: a path, or a name in samples/\"}},\"required\":[\"path\"],"
-                            "\"additionalProperties\":false}"),
+		 "looked for by its file name in samples/ and then among the recorded clips, and an MP4 is replayed "
+		 "on Windows only."),
+     .input_schema = DD_STR(
+		 "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The "
+		 "clip or picture: a path, or the name of a sample or a recorded clip\"}},\"required\":[\"path\"],"
+		 "\"additionalProperties\":false}"),
      .tier = UI_AGENT_TIER_CAPTURE,
      .flags = UI_AGENT_TOOL_NEEDS_WINDOW,
      .run = tool_replay_start},

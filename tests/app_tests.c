@@ -325,6 +325,31 @@ static void samples_resolve(dd_test* t)
 	                 !lb_path_is_absolute(dd_string_cstr("x.png")));
 }
 
+/* A name is looked for in each folder in turn, so a clip outside samples/ is found by its name; the refusals hold. */
+static void samples_lookup(dd_test* t)
+{
+	uint8_t sample_storage[1024];
+	uint8_t storage[1024];
+	dd_string path;
+	const dd_string sample = lbt_sample_path(t, "samp01.png", dd_slice_u8_make(sample_storage, sizeof sample_storage));
+	if (sample.len == 0)
+	{
+		dd_test_skip(t, "samples/samp01.png is not given");
+		return;
+	}
+	const dd_string held = dd_string_make(sample.p, sample.len - strlen("/samp01.png"));
+	const dd_string folders[] = {dd_string_make(NULL, 0), DD_STR("no-such-folder"), held};
+	const dd_view_string all = dd_view_string_make(folders, 3);
+	const dd_slice_u8 room = dd_slice_u8_make(storage, sizeof storage);
+	DD_EXPECT_STATUS(t, DD_OK, lb_samples_lookup(all, dd_string_cstr("samp01.png"), room, &path));
+	DD_EXPECT(t, path.len == sample.len && path.p[held.len] == '/');
+	DD_EXPECT_STATUS(t, DD_NOT_FOUND, lb_samples_lookup(all, dd_string_cstr("no-such.png"), room, &path));
+	DD_EXPECT(t, path.len == 0);
+	DD_EXPECT_STATUS(t, DD_NOT_FOUND,
+	                 lb_samples_lookup(dd_view_string_make(folders, 2), dd_string_cstr("samp01.png"), room, &path));
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, lb_samples_lookup(all, dd_string_cstr("../samp01.png"), room, &path));
+}
+
 /* Clip extensions are matched the way Windows matches them - without regard to case - and only where a name has a dot. */
 static void clip_names(dd_test* t)
 {
@@ -395,6 +420,7 @@ static const dd_test_case app_cases[] = {
 	{"latest_refusal", latest_refusal},
 	{"samples_outside_bundle", samples_outside_bundle},
 	{"samples_resolve", samples_resolve},
+	{"samples_lookup", samples_lookup},
 	{"clip_names", clip_names},
 	{"score_means", score_means},
 };

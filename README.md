@@ -28,7 +28,7 @@ capture. The H.264 comparison and MP4 support are Windows-only; stills and
 
 The desktop app starts the camera. **Face priority** toggles face detection
 and weighting so you can compare the results. **Record clip** saves to
-`samples/` on Windows while the camera is running. **Retry camera** appears
+`low-ban` in your Videos folder, on Windows while the camera is running. **Retry camera** appears
 after a capture failure. Rendering uses the CPU by default; pass `-gpu` to
 the launch command to request hardware rendering.
 

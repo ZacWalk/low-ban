@@ -549,7 +549,7 @@ static void evaluate_clips(evaluation* ev)
 	}
 	if (recorded.count == 0 && streams.count == 0)
 	{
-		print_line("no clips in samples/ - record one with the Record clip button, or add a .y4m sequence, "
+		print_line("no clips in samples/ - copy in one the Record clip button saved, or add a .y4m sequence, "
 		           "to measure motion\n");
 		lb_samples_free(&recorded);
 		lb_samples_free(&streams);
