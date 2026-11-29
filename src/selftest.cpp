@@ -1,5 +1,5 @@
 // Headless checks for everything that does not need a camera or a window.
-// Run with: low-ban-64d.exe /test
+// Run with: exe/low-ban-64d /test (low-ban-64d.exe on Windows)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -231,6 +231,80 @@ namespace
 		      "NV12 decodes into the same planes, chroma rows repeated");
 		check(!decode_nv12(from_nv12, nv12.data(), nv12.size() - 1, width, height, nv12_stride, plane_rows),
 		      "short NV12 buffers are rejected");
+	}
+
+	// A camera that hands over its own buffers, as V4L2 does. At the wanted size a buffer is only
+	// unpacked, past its rows' padding; at another the middle of it, at the wanted shape, is scaled.
+	void test_camera_frames()
+	{
+		std::printf("camera frames\n");
+
+		// Every row is padded to 24 bytes with a value no plane holds.
+		constexpr int width = 8;
+		constexpr int height = 4;
+		constexpr int stride = 24;
+		std::vector<uint8_t> yuyv(static_cast<size_t>(stride) * height, 0xee);
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width / 2; ++x)
+			{
+				uint8_t* p = yuyv.data() + static_cast<size_t>(y) * stride + x * 4;
+				p[0] = static_cast<uint8_t>(y * 10 + x * 2);
+				p[1] = static_cast<uint8_t>(100 + y);
+				p[2] = static_cast<uint8_t>(y * 10 + x * 2 + 1);
+				p[3] = static_cast<uint8_t>(200 + y);
+			}
+		const camera_layout packed{camera_pixels::yuyv, width, height, stride};
+		video_frame frame;
+		check(convert_camera_frame(packed, yuyv.data(), yuyv.size(), width, height, frame) && frame.width() == width &&
+		          frame.height() == height && frame.luma(7, 3) == 37 && frame.cb(3, 2) == 102 && frame.cr(0, 1) == 201,
+		      "a YUYV buffer at the wanted size is unpacked past its row padding");
+		check(!convert_camera_frame(packed, yuyv.data(), yuyv.size() - 1, width, height, frame),
+		      "a camera buffer shorter than its layout is rejected");
+
+		constexpr int nv12_stride = 10;
+		std::vector<uint8_t> nv12(static_cast<size_t>(nv12_stride) * (height + height / 2), 0xee);
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+				nv12[static_cast<size_t>(y) * nv12_stride + x] = static_cast<uint8_t>(y * 10 + x);
+		for (int y = 0; y < height / 2; ++y)
+			for (int x = 0; x < width / 2; ++x)
+			{
+				nv12[static_cast<size_t>(height + y) * nv12_stride + x * 2] = static_cast<uint8_t>(60 + y);
+				nv12[static_cast<size_t>(height + y) * nv12_stride + x * 2 + 1] = static_cast<uint8_t>(190 + y);
+			}
+		check(convert_camera_frame({camera_pixels::nv12, width, height, nv12_stride}, nv12.data(), nv12.size(), width,
+		                           height, frame) &&
+		          frame.luma(5, 3) == 35 && frame.cb(1, 3) == 61 && frame.cr(2, 0) == 190,
+		      "an NV12 buffer at the wanted size is unpacked, its chroma rows repeated");
+
+		// Wider than 4:3 by half: its outer quarters never reach the frame, and the flat middle
+		// keeps its values through the scaling, down or up.
+		constexpr int wide_width = 32;
+		constexpr int wide_height = 12;
+		std::vector<uint8_t> wide(static_cast<size_t>(wide_width) * 2 * wide_height);
+		for (int y = 0; y < wide_height; ++y)
+			for (int x = 0; x < wide_width; x += 2)
+			{
+				uint8_t* p = wide.data() + (static_cast<size_t>(y) * wide_width + x) * 2;
+				const auto luma = static_cast<uint8_t>(x < 8 ? 16 : x >= 24 ? 235 : 120);
+				p[0] = luma;
+				p[1] = 90;
+				p[2] = luma;
+				p[3] = 160;
+			}
+		const camera_layout wider{camera_pixels::yuyv, wide_width, wide_height, wide_width * 2};
+		bool framed = true;
+		for (const int scale : {1, 4})
+		{
+			const int out_width = 8 * scale;
+			const int out_height = 6 * scale;
+			framed = framed && convert_camera_frame(wider, wide.data(), wide.size(), out_width, out_height, frame) &&
+			         frame.width() == out_width && frame.height() == out_height;
+			for (int y = 0; framed && y < out_height; ++y)
+				for (int x = 0; framed && x < out_width; ++x)
+					framed = frame.luma(x, y) == 120 && frame.cb(x / 2, y) == 90 && frame.cr(x / 2, y) == 160;
+		}
+		check(framed, "a wider camera is framed about its middle at the wanted shape and scaled to it");
 	}
 
 	void test_entropy()
@@ -953,7 +1027,7 @@ namespace
 		std::vector<video_frame> written;
 		{
 			clip_writer writer;
-			if (!writer.open(path.wstring(), 640, 480, packet_hz, error))
+			if (!writer.open(path, 640, 480, packet_hz, error))
 			{
 				skip("clip recording", error);
 				return;
@@ -972,7 +1046,7 @@ namespace
 		}
 
 		clip_reader reader;
-		check(reader.open(path.wstring(), 640, 480, error), "a recorded clip opens for replay");
+		check(reader.open(path, 640, 480, error), "a recorded clip opens for replay");
 		video_frame frame;
 		double seconds = 0.0;
 		double previous = -1.0;
@@ -1016,7 +1090,7 @@ namespace
 
 		clip_reader reader;
 		std::string error;
-		const bool opened = reader.open(path.wstring(), 32, 24, error);
+		const bool opened = reader.open(path, 32, 24, error);
 		video_frame frame;
 		double seconds = 0.0;
 		int frames = 0;
@@ -1106,9 +1180,10 @@ namespace
 
 		// A real face, from the stills the evaluation scores, read as the camera delivers frames.
 		video_frame sample;
-		if (!load_still(asset_path(L"..\\samples\\samp01.png"), 640, 480, sample))
+		std::string still_error;
+		if (load_still(samples_folder() / "samp01.png", 640, 480, sample, still_error) != still_result::loaded)
 		{
-			skip("a real face", "samples\\samp01.png could not be read");
+			skip("a real face", "samples/samp01.png could not be read: " + still_error);
 			return;
 		}
 		const std::vector<detected_face> faces = detector.detect(sample.luma);
@@ -1195,6 +1270,7 @@ int run_self_test()
 
 	test_image_ops();
 	test_yuy2();
+	test_camera_frames();
 	test_entropy();
 	test_codec();
 	test_loop_filter();

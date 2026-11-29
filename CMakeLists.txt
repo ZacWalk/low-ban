@@ -2,65 +2,61 @@ cmake_minimum_required(VERSION 3.21)
 
 project(low-ban LANGUAGES CXX VERSION 1.0.0)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "low-ban is a Win32 SDK application and only builds on Windows.")
+# Windows builds with MSVC over Media Foundation, Linux with GCC over V4L2 and libdesktop's SDL3 backend.
+if(WIN32 AND NOT MSVC)
+    message(FATAL_ERROR "low-ban on Windows requires MSVC; no other toolchain is supported.")
 endif()
-if(NOT MSVC)
-    message(FATAL_ERROR "low-ban requires MSVC; no other toolchain is supported.")
+if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "low-ban builds on Windows and Linux only.")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "low-ban is 64-bit only; configure with an x64 toolchain.")
 endif()
 
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-
-# Develop against a sibling libdesktop checkout when one exists; a fresh clone
-# uses the first published revision that contains the four-library UI layer.
-if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_LIBDESKTOP
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../libdesktop/CMakeLists.txt")
-    set(FETCHCONTENT_SOURCE_DIR_LIBDESKTOP "${CMAKE_CURRENT_SOURCE_DIR}/../libdesktop"
-        CACHE PATH "Local libdesktop checkout to build against")
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+else()
+    # A Debug build checks what MSVC's Debug library checks - an index past the end, a clamp whose bounds have
+    # crossed - with libstdc++'s assertions, in libdesktop and libmug as in low-ban.
+    add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
 endif()
 
-include(FetchContent)
-FetchContent_Declare(libdesktop
-    GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-    GIT_TAG        d172a12c6e3df0831a641133b96d073559a99db5
-)
-FetchContent_MakeAvailable(libdesktop)
-
-# Faces come from libmug, likewise from a sibling checkout when there is one, so a libmug
-# change can be tried here before it is committed there. Detection alone: low-ban never
-# recognises anyone, so libmug neither fetches nor builds SFace.
-if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_LIBMUG
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../libmug/CMakeLists.txt")
-    set(FETCHCONTENT_SOURCE_DIR_LIBMUG "${CMAKE_CURRENT_SOURCE_DIR}/../libmug"
-        CACHE PATH "Local libmug checkout to build against")
-endif()
-
+# libdesktop's and libmug's pins are in cmake/dd-dependencies.json. A sibling ../libdesktop or ../libmug checkout is
+# built in its place when there is one, so a change there can be tried here before it is committed; CI and a fresh
+# clone build the pins. Faces are detection alone: low-ban never recognises anyone, so libmug neither fetches nor
+# builds SFace.
 set(LIBMUG_RECOGNITION OFF)
-FetchContent_Declare(libmug
-    GIT_REPOSITORY https://github.com/ZacWalk/libmug.git
-    GIT_TAG        fd94430daf52949ed719acaa4d7a8a072464178e
+option(DD_SIBLINGS "Build a dependency from the sibling checkout its declaration names, where one exists" ON)
+include(FetchContent)
+include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+dd_load_dependencies("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
+
+set(low_ban_sources
+    src/capture.cpp
+    src/codec.cpp
+    src/engine.cpp
+    src/entropy.cpp
+    src/evaluate.cpp
+    src/expression-prior.cpp
+    src/face.cpp
+    src/image.cpp
+    src/landmarks.cpp
+    src/main.cpp
+    src/selftest.cpp
+    src/session.cpp
+    src/warp.cpp
 )
-FetchContent_MakeAvailable(libmug)
+
+# Windows' camera, clips and H.264 are Media Foundation's. Linux's camera is V4L2's; it has no H.264 codec, so neither
+# the baseline nor clip recording. Stills are libdesktop's on both.
+if(WIN32)
+    list(APPEND low_ban_sources src/baseline.cpp src/capture-windows.cpp)
+else()
+    list(APPEND low_ban_sources src/baseline-linux.cpp src/capture-linux.cpp)
+endif()
 
 libdesktop_add_app(low-ban
-    SOURCES
-        src/baseline.cpp
-        src/capture.cpp
-        src/codec.cpp
-        src/engine.cpp
-        src/entropy.cpp
-        src/evaluate.cpp
-        src/expression-prior.cpp
-        src/face.cpp
-        src/image.cpp
-        src/landmarks.cpp
-        src/main.cpp
-        src/selftest.cpp
-        src/session.cpp
-        src/warp.cpp
+    SOURCES     ${low_ban_sources}
     ICON        src/app.ico
     DESCRIPTION "low-ban - low bandwidth video experiment"
     OUTPUT_NAME low-ban-64
@@ -69,6 +65,7 @@ libdesktop_add_app(low-ban
 target_sources(low-ban PRIVATE
     src/baseline.h
     src/capture.h
+    src/capture-backend.h
     src/codec.h
     src/engine.h
     src/entropy.h
@@ -81,9 +78,13 @@ target_sources(low-ban PRIVATE
 
 target_compile_features(low-ban PRIVATE cxx_std_20)
 target_include_directories(low-ban PRIVATE src)
-target_compile_definitions(low-ban PRIVATE WIN32 _WINDOWS NOMINMAX UNICODE _UNICODE)
-target_compile_options(low-ban PRIVATE /W4 /MP /permissive-)
-target_link_libraries(low-ban PRIVATE libdesktop::ui libmug::libmug windowscodecs)
+if(MSVC)
+    target_compile_definitions(low-ban PRIVATE WIN32 _WINDOWS NOMINMAX UNICODE _UNICODE)
+    target_compile_options(low-ban PRIVATE /W4 /MP /permissive-)
+else()
+    target_compile_options(low-ban PRIVATE -Wall -Wextra)
+endif()
+target_link_libraries(low-ban PRIVATE libdesktop::ui libmug::libmug)
 
 set_target_properties(low-ban PROPERTIES
     DEBUG_POSTFIX d
@@ -96,15 +97,37 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(low_ban_tests tests/smoke.cpp)
     target_compile_features(low_ban_tests PRIVATE cxx_std_17)
-    target_compile_options(low_ban_tests PRIVATE /W4)
+    if(MSVC)
+        target_compile_options(low_ban_tests PRIVATE /W4)
+    else()
+        target_compile_options(low_ban_tests PRIVATE -Wall -Wextra)
+    endif()
     add_test(NAME low_ban_unit COMMAND low_ban_tests)
     set_tests_properties(low_ban_unit PROPERTIES TIMEOUT 30 LABELS "low-ban;headless")
 
     add_test(NAME low_ban_selftest COMMAND low-ban /test)
     set_tests_properties(low_ban_selftest PROPERTIES
         TIMEOUT 120 LABELS "low-ban;headless" WORKING_DIRECTORY "$<TARGET_FILE_DIR:low-ban>")
+    if(NOT WIN32)
+        # /test opens no window, and SDL's offscreen driver keeps anything that reaches for a display off the screen.
+        set_tests_properties(low_ban_selftest PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
+    endif()
 
-    add_test(NAME low_ban_manifest COMMAND "${CMAKE_COMMAND}"
-        "-DEXE=$<TARGET_FILE:low-ban>" -P "${PROJECT_SOURCE_DIR}/tests/manifest.cmake")
-    set_tests_properties(low_ban_manifest PROPERTIES TIMEOUT 30 LABELS "low-ban;headless")
+    # The app's agent session (libdesktop's docs/agent.md), driven as an agent drives it with its window out of sight.
+    # A session leaves the camera off until camera_start, so the test films no one.
+    libdesktop_add_agent_test(low-ban NAME low_ban_agent LABELS "low-ban;headless")
+    if(TEST low_ban_agent AND NOT WIN32)
+        # Folders of its own keep the settings a session saves from the user's.
+        set(home "${CMAKE_CURRENT_BINARY_DIR}/agent-home")
+        file(MAKE_DIRECTORY "${home}/config" "${home}/data" "${home}/cache")
+        set_property(TEST low_ban_agent APPEND PROPERTY ENVIRONMENT
+            "XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
+    endif()
+
+    # The application manifest is Windows'.
+    if(WIN32)
+        add_test(NAME low_ban_manifest COMMAND "${CMAKE_COMMAND}"
+            "-DEXE=$<TARGET_FILE:low-ban>" -P "${PROJECT_SOURCE_DIR}/tests/manifest.cmake")
+        set_tests_properties(low_ban_manifest PROPERTIES TIMEOUT 30 LABELS "low-ban;headless")
+    endif()
 endif()

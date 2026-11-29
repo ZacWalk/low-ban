@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "low-ban"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/low-ban"
+abstract: >-
+  low-ban is a low bandwidth video experiment: a face-prioritised codec that
+  spends a 20 kbit/s call's scarce bits on faces, side by side with H.264 at the
+  same rate and given the same face boxes. The aim is to preserve the user's
+  expressions, so that non-verbal communication survives even when the video
+  frame is heavily compressed: five landmarks a face move the face the receiver
+  holds, and the picture's bits go where a face moves beyond what those five
+  points say, learned offline as an expression prior.
+keywords:
+  - "video compression"
+  - "video codec"
+  - "low bandwidth"
+  - "video conferencing"
+  - "facial landmarks"
+  - "H.264"
+license: MIT

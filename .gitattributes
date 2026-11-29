@@ -4,3 +4,4 @@
 /tools/generate_icon.py text eol=lf
 /tools/iconlib.py -text linguist-vendored
 /src/app.ico -text
+/src/app-icon.bmp -text
