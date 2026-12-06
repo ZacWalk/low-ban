@@ -10,7 +10,7 @@ do not duplicate its content in other markdown files.
 
 ## Essentials
 
-- C++20 at the libdesktop boundary - `main.cpp`; the engine, which asks libdesktop's platform
+- C++23 at the libdesktop boundary - `main.cpp`; the engine, which asks libdesktop's platform
   where the executable is and what the time is, and runs its threads as `platform::start_thread`
   loops; and `capture.cpp`, which decodes stills and readies the console's media thread through
   it - while the processing modules stay C++17-compatible. x64 `Debug` and `Release` only, on
@@ -28,19 +28,13 @@ do not duplicate its content in other markdown files.
   hand. Rerun the tool - in a virtual environment with `tools/requirements.txt` - when changing
   how the prior is learned, and quote its report: faces, people, how much the five points
   explain, and each feature's share of the rest.
-- Build, launch, test and evaluate through `dd.ps1` on Windows. The [dd](https://github.com/ZacWalk/dd)
-  build driver is vendored unmodified - `dd.ps1` and `.dd/`, with hashes in
-  [docs/dd-upstream.json](docs/dd-upstream.json) - so never edit it. Project settings and the
-  `evaluate` command live in `dd.psd1`, and `.\dd.ps1 commands --json` lists project commands.
-  dd's [two modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes) and
-  [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands) are documented
-  upstream. dd does not build GUI targets on Linux yet, so there the `linux-debug` and
-  `linux-release` presets build and test directly, as the [README](README.md#linux) shows;
-  `evaluate` runs through dd on both.
+- Build, launch, test and evaluate through `dd.ps1` on Windows or `./dd` on
+  Linux/macOS; both are thin local wrappers over `CMakePresets.json`. Dependencies
+  are pinned in `cmake/dd-dependencies.json` and fetched by `cmake/dependencies.cmake`.
 - Add a check to `src/selftest.cpp` for anything that can be tested without a camera, and
-  run `.\dd.ps1 test --label low-ban` before finishing; it runs `/test` in both
+  run `.\dd.ps1 test -L low-ban` before finishing; it runs `/test` in both
   configurations, and `low_ban_agent`, the agent session's smoke test, which leaves the camera
-  off. On Linux run `ctest --preset linux-debug -L low-ban` and its Release twin.
+  off. On Linux/macOS run `./dd test -L low-ban`.
   Checks that need Media Foundation's H.264 encoder skip, not fail, where Windows lacks it,
   where the child-process probe finds it crashes, and on Linux; keep it that way. The
   probe fails on GitHub's Windows Server runners, so CI does not exercise H.264 and those

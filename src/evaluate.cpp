@@ -40,7 +40,7 @@ namespace
 			std::error_code kind;
 			if (matches && entry->is_regular_file(kind)) names.push_back(name);
 		}
-		std::sort(names.begin(), names.end());
+		std::ranges::sort(names);
 		return names;
 	}
 

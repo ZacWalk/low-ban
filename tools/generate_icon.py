@@ -40,4 +40,7 @@ def draw(canvas: Canvas) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(generate(draw, ROOT / "src/app.ico", {ROOT / "src/app-icon.bmp": 128}))
+    raise SystemExit(generate(draw, ROOT / "src/app.ico", {
+        ROOT / "src/app-icon.bmp": 128,
+        ROOT / "src/app-icon.icns": 512,
+    }))

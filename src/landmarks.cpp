@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <numbers>
 
 namespace
 {
@@ -13,7 +14,7 @@ namespace
 
 	double smoothing(const double cutoff, const double seconds)
 	{
-		const double time_constant = 1.0 / (2.0 * 3.14159265358979323846 * cutoff);
+		const double time_constant = 1.0 / (2.0 * std::numbers::pi * cutoff);
 		return 1.0 / (1.0 + time_constant / seconds);
 	}
 }

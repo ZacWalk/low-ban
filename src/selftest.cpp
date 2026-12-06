@@ -5,8 +5,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <string>
 #include <vector>
+
+#include "libdesktop/platform/test_support.h"
 
 #include "baseline.h"
 #include "capture.h"
@@ -24,7 +27,7 @@ namespace
 	int failures = 0;
 	int checks = 0;
 	int skipped = 0;
-	constexpr double pi = 3.14159265358979323846;
+	constexpr double pi = std::numbers::pi;
 
 	void check(const bool condition, const char* description)
 	{
@@ -1018,11 +1021,11 @@ namespace
 		      "the face offset buys a finer face");
 	}
 
-	void test_clip()
+	void test_clip(platform::test::temp_files& temps)
 	{
 		std::printf("clip recording\n");
 
-		const std::filesystem::path path = std::filesystem::temp_directory_path() / "low-ban-selftest.mp4";
+		const std::filesystem::path path = platform::to_stream_path(temps.next_path(".mp4"));
 		std::string error;
 		std::vector<video_frame> written;
 		{
@@ -1062,7 +1065,6 @@ namespace
 			++frames;
 		}
 		reader.close();
-		std::filesystem::remove(path);
 		std::printf("  %d frames replayed, worst %.1f dB\n", frames, worst);
 		check(error.empty() && frames == 10 && ordered, "every frame replays in order");
 		check(worst > 30.0, "a recorded clip is a faithful source");
@@ -1070,11 +1072,11 @@ namespace
 
 	// A wide YUV4MPEG2 stream is cropped about its centre to the capture's shape - the outer
 	// bands here never reach the frame - and scaled, and its frames keep the stream's rate.
-	void test_y4m()
+	void test_y4m(platform::test::temp_files& temps)
 	{
 		std::printf("y4m replay\n");
 
-		const std::filesystem::path path = std::filesystem::temp_directory_path() / "low-ban-selftest.y4m";
+		const std::filesystem::path path = platform::to_stream_path(temps.next_path(".y4m"));
 		{
 			std::ofstream out(path, std::ios::binary);
 			out << "YUV4MPEG2 W64 H36 F30:1 Ip A1:1 C420jpeg\n";
@@ -1104,7 +1106,6 @@ namespace
 			++frames;
 		}
 		reader.close();
-		std::filesystem::remove(path);
 		check(exact && frames == 3 && error.empty(),
 		      "a y4m stream replays cropped to the capture's shape at its own frame rate");
 	}
@@ -1191,7 +1192,7 @@ namespace
 		check(!faces.empty(), "the sample's face is found");
 		if (faces.empty()) return;
 
-		const auto largest = std::max_element(faces.begin(), faces.end(), [](const auto& a, const auto& b)
+		const auto largest = std::ranges::max_element(faces, [](const auto& a, const auto& b)
 		{ return a.box.width() < b.box.width(); });
 		const std::vector<point_i>& p = largest->points;
 		check(p.size() == face_point_count && p[eye_left].x < p[eye_right].x && p[eye_left].y < p[nose_tip].y &&
@@ -1233,8 +1234,7 @@ namespace
 			return static_cast<int>(
 				expression_prior[static_cast<int>(y / cell) * expression_prior_cells + static_cast<int>(x / cell)]);
 		};
-		check(*std::max_element(std::begin(expression_prior), std::end(expression_prior)) == 255,
-		      "the prior reaches the most important");
+		check(*std::ranges::max_element(expression_prior) == 255, "the prior reaches the most important");
 		check(prior(56, 92) > prior(10, 72) && prior(38, 48) > prior(10, 72),
 		      "the mouth and the eyes outrank the cheek");
 
@@ -1267,6 +1267,7 @@ int run_self_test()
 	failures = 0;
 	checks = 0;
 	skipped = 0;
+	platform::test::temp_files temps;
 
 	test_image_ops();
 	test_yuy2();
@@ -1279,11 +1280,18 @@ int run_self_test()
 	test_landmark_wire();
 	test_landmark_filter();
 	test_baseline();
-	test_clip();
-	test_y4m();
+	test_clip(temps);
+	test_y4m(temps);
 	test_session();
 	test_detector();
 	test_importance();
+
+	for (const auto& error : temps.delete_temps())
+	{
+		++checks;
+		++failures;
+		std::printf("  [FAIL] temporary fixture cleanup: %s\n", error.c_str());
+	}
 
 	std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skipped);
 	return failures == 0 ? 0 : 1;
