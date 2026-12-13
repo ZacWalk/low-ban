@@ -53,8 +53,9 @@ Visual Studio with the Desktop C++ workload; `dd.ps1` finds it and the CMake and
 ```
 
 The checks are the self test (`/test`) in both configurations, which prints its
-check, failure and skip counts, the manifest check, and `low_ban_agent`,
-libdesktop's smoke test of the agent session, which never starts the camera.
+check, failure and skip counts, the manifest check, `low_ban_agent`,
+libdesktop's smoke test of the agent session, and `low_ban_mcp`, which drives
+low-ban's own tools on a generated still; neither starts the camera.
 `ctest --preset debug -L headless -V --no-tests=error` reruns them without
 building (`release` for Release). Run the self test directly with its output
 piped: `& .\exe\low-ban-64.exe /test 2>&1 | Out-Host; $LASTEXITCODE`.
@@ -78,7 +79,8 @@ Line Tools, CMake and Ninja, using AVFoundation for camera capture) build with
 Linux ships no H.264 codec, and low-ban uses only the system's: the H.264 pane
 says the baseline is unavailable, there is no Record clip button, `evaluate`
 leaves the H.264 columns unscored and replays `.y4m` sequences but not recorded
-clips, and the self test skips what needs H.264, saying why. The camera is the
+clips, and the self test skips what needs H.264, saying why. The macOS build is
+the same, as low-ban does not use the H.264 codec macOS ships. The camera is the
 first V4L2 capture device, and stills decode through libdesktop as they do on
 Windows; [design.md](docs/design.md#platforms) has the details.
 
