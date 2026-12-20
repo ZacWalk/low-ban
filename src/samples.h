@@ -1,0 +1,45 @@
+/* The files in samples/: the stills and clips that replay_start shows and the evaluation scores. */
+#ifndef LB_SAMPLES_H
+#define LB_SAMPLES_H
+
+#include "dd.h"
+
+enum
+{
+	LB_SAMPLE_NAME_CAP = 256
+};
+
+typedef struct lb_sample
+{
+	char name[LB_SAMPLE_NAME_CAP];
+	uint64_t bytes;
+} lb_sample;
+
+/* One array from the allocator, sorted by name. */
+typedef struct lb_samples
+{
+	char folder[1024];
+	size_t folder_len;
+	lb_sample* items;
+	size_t count;
+	size_t cap;
+	const dd_allocator* alloc;
+} lb_samples;
+
+/* The regular files in folder whose extension is one of extensions, ignoring case as Windows' file system does, sorted
+   by name. A folder that cannot be listed, or whose path is too long to keep, gives none. DD_NO_MEMORY when the
+   allocator refuses. */
+dd_status lb_samples_find(const dd_allocator* alloc, dd_string folder, dd_view_string extensions, lb_samples* out);
+/* The same in low-ban's own samples folder. */
+dd_status lb_samples_find_own(const dd_allocator* alloc, dd_view_string extensions, lb_samples* out);
+void lb_samples_free(lb_samples* s);
+
+/* folder/name into storage; empty when it does not fit. */
+dd_string lb_samples_path(const lb_samples* s, size_t i, dd_slice_u8 storage);
+/* Whether a name is a clip (.y4m or .mp4) rather than a still. */
+bool lb_sample_is_clip(dd_string name);
+
+/* Whether a path names its place from a root: "/x", "\x" or "C:...". */
+bool lb_path_is_absolute(dd_string path);
+
+#endif

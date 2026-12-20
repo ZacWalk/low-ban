@@ -8,7 +8,20 @@
             "program": "${workspaceFolder}/exe/low-ban-64d.exe",
             "args": [],
             "cwd": "${workspaceFolder}/exe",
-            "preLaunchTask": "Build low-ban"
+            "preLaunchTask": "Build low-ban (Debug)"
+        },
+        {
+            "name": "Debug unit tests",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/exe/low_ban_testsd.exe",
+            "args": [
+                "--data",
+                "${workspaceFolder}/samples"
+            ],
+            "cwd": "${workspaceFolder}/exe",
+            "console": "integratedTerminal",
+            "preLaunchTask": "Build low-ban (Debug)"
         },
         {
             "name": "Debug self test",
@@ -20,7 +33,7 @@
             ],
             "cwd": "${workspaceFolder}/exe",
             "console": "integratedTerminal",
-            "preLaunchTask": "Build low-ban"
+            "preLaunchTask": "Build low-ban (Debug)"
         }
     ]
 }

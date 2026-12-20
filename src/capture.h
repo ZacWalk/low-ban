@@ -1,155 +1,117 @@
-// Webcam capture, recording and replay of short clips, and the stills the offline evaluation
-// scores. Windows captures, records and replays through Media Foundation (capture-windows.cpp).
-// Linux captures through V4L2, but ships no H.264 codec, so it neither records clips nor replays
-// MP4 (capture-linux.cpp). Stills, which libdesktop decodes on both, YUV4MPEG2 replay and the
-// conversions both backends share are capture.cpp's. YUY2 is requested because it is what
-// webcams natively produce.
-#pragma once
-
-#include <cstddef>
-#include <cstdint>
-#include <filesystem>
-#include <functional>
-#include <string>
+/* Webcam capture, recording and replay of short clips, and the stills the offline evaluation scores. Windows captures,
+   records and replays through Media Foundation (capture_win.c). Linux captures through V4L2 (capture_linux.c) and
+   macOS through AVFoundation (capture_macos.m); neither ships an H.264 codec low-ban drives, so they neither record
+   clips nor replay MP4. Stills, which libdesktop decodes everywhere, YUV4MPEG2 replay and the conversions every backend
+   shares are capture.c's. YUY2 is requested because it is what webcams natively produce. */
+#ifndef LB_CAPTURE_H
+#define LB_CAPTURE_H
 
 #include "image.h"
 
-// Runs backend-owned Media Foundation work on a fresh thread readied as libdesktop readies a
-// worker's - on Windows, COM's multithreaded apartment, as the engine's threads are. The GUI
-// entry point is STA, so console modes use this boundary rather than trying to change the
-// apartment of the UI thread. Linux has no apartments: the callback still runs on a fresh
-// thread, and every thread counts as an MTA.
-int run_on_mta(const std::function<int()>& callback);
-bool is_mta_thread();
-
-// Process-wide Media Foundation lifetime. One instance must outlive every webcam. Nothing on Linux.
-class media_foundation
+#ifdef __cplusplus
+extern "C"
 {
-public:
-	media_foundation();
-	// NOLINTNEXTLINE(performance-trivially-destructible): Windows' shuts Media Foundation down
-	~media_foundation();
+#endif
 
-	media_foundation(const media_foundation&) = delete;
-	media_foundation& operator=(const media_foundation&) = delete;
+/* Readies the calling thread for media work - on Windows, COM's multithreaded apartment, which Media Foundation's
+   synchronous reader and the H.264 baseline's transforms ask of the thread that drives them - and undoes it. Other
+   systems have no apartments: entering always succeeds. Every lb_media_thread_enter that succeeded is paired with one
+   lb_media_thread_leave on the same thread. */
+bool lb_media_thread_enter(void);
+void lb_media_thread_leave(void);
+bool lb_is_mta_thread(void);
 
-private:
-	bool started = false;
-};
+/* Runs fn(ctx) on a fresh thread readied by lb_media_thread_enter, and answers what it returns: the GUI's thread is a
+   single-threaded apartment, so console modes do their media work here. 1 when the thread cannot be started or
+   readied. */
+typedef int (*lb_media_fn)(void* ctx);
+int lb_run_on_mta(lb_media_fn fn, void* ctx);
 
-// The first camera: the first to activate on Windows, the first V4L2 capture device on Linux.
-class webcam
+/* The process-wide Media Foundation lifetime: started before any webcam opens, stopped after the last closes. Nothing
+   elsewhere. lb_media_stop is a no-op when lb_media_start did not succeed. */
+bool lb_media_start(void);
+void lb_media_stop(bool started);
+
+/* The first camera: the first to activate on Windows, the first V4L2 capture device on Linux, the default AVFoundation
+   device on macOS. */
+typedef struct lb_webcam lb_webcam;
+
+/* Fails, with "no camera was found", when there is none. */
+dd_status lb_webcam_open(int32_t width, int32_t height, const dd_allocator* alloc, lb_webcam** out, dd_error* error);
+void lb_webcam_close(lb_webcam* camera);
+
+/* Waits for the next frame - half a second at most on Linux and macOS. DD_OK with *got false is a dropped or
+   malformed sample, or none: the caller simply tries again. A failure is the camera stopped for good - taken by another
+   application, unplugged - with the words for why, and every later read would fail the same way. */
+dd_status lb_webcam_read(lb_webcam* camera, lb_frame* frame, bool* got, dd_error* error);
+
+/* Records frames to an MP4 file for evaluate to replay. The caller decides which frames to write and they are stamped
+   at even intervals, so a clip always plays back at exactly frames_per_second. The H.264 inside is at a rate high
+   enough to be a faithful source. A clip that is never closed cannot be played back. */
+typedef struct lb_clip_writer lb_clip_writer;
+
+/* Whether this system can record clips at all. Windows can, through Media Foundation's H.264 encoder, though open still
+   fails where that encoder is unusable, and with DD_TIMEOUT while lb_h264_check is still finding out. */
+bool lb_clip_writer_available(void);
+dd_status lb_clip_writer_open(dd_string path, int32_t width, int32_t height, int32_t frames_per_second,
+                              const dd_allocator* alloc, lb_clip_writer** out, dd_error* error);
+dd_status lb_clip_writer_write(lb_clip_writer* clip, const lb_frame* frame, dd_error* error);
+int32_t lb_clip_writer_frames(const lb_clip_writer* clip);
+/* Finishes the file and frees the writer, whatever the answer; null is a no-op. */
+dd_status lb_clip_writer_close(lb_clip_writer* clip, dd_error* error);
+
+/* Plays a clip back as captured frames, each with its time in seconds: a clip recorded here, or a YUV4MPEG2 (.y4m)
+   stream such as the standard video-conferencing test sequences, cropped to the capture's shape about its centre.
+   Frames come out at width x height whatever size the clip was recorded at. Linux and macOS open YUV4MPEG2 alone. */
+typedef struct lb_clip_reader lb_clip_reader;
+
+dd_status lb_clip_reader_open(dd_string path, int32_t width, int32_t height, const dd_allocator* alloc,
+                              lb_clip_reader** out, dd_error* error);
+/* DD_OK with *ended true at the end of the clip. */
+dd_status lb_clip_reader_read(lb_clip_reader* clip, lb_frame* frame, double* seconds, bool* ended, dd_error* error);
+void lb_clip_reader_close(lb_clip_reader* clip);
+
+typedef enum lb_still_result
 {
-public:
-	webcam() = default;
-	~webcam();
+	LB_STILL_LOADED,
+	LB_STILL_FAILED,     /* missing, damaged or not a picture */
+	LB_STILL_UNSUPPORTED /* this system cannot decode pictures at all */
+} lb_still_result;
 
-	webcam(const webcam&) = delete;
-	webcam& operator=(const webcam&) = delete;
+/* A still picture - a PNG in samples/, or anything else the system can decode - scaled to width x height and converted
+   to planes as the camera delivers them: BT.601 at video range, chroma half width. libdesktop decodes it, on any
+   thread, and the whole picture, whatever its shape, is resampled to that size as a camera's frames are, averaging
+   where it shrinks. The frame's allocator holds the decoded picture while it is converted. A picture of more pixels
+   than 8192 x 8192 fails with DD_LIMIT, from its header, before any of it is decoded. error says why a picture was not
+   loaded. */
+lb_still_result lb_load_still(dd_string path, int32_t width, int32_t height, lb_frame* frame, dd_error* error);
 
-	// Fails with "no camera was found" when there is none.
-	bool open(int width, int height, std::string& error);
-	void close();
-	bool is_open() const;
-
-	// Blocks until the next frame is available - on Linux for half a second at most. Returns false
-	// on a dropped or malformed sample, or none; the caller should simply try again. When the
-	// camera has stopped for good - taken by another application, unplugged - it also sets `error`
-	// to say why, and every later read would fail the same way.
-	bool read(video_frame& frame, std::string& error);
-
-private:
-	struct impl;
-	impl* state = nullptr;
-};
-
-// Records frames to an MP4 file for `evaluate` to replay. The caller decides which frames to
-// write and they are stamped at even intervals, so a clip always plays back at exactly
-// `frames_per_second`. The H.264 inside is at a rate high enough to be a faithful source.
-class clip_writer
+/* How a camera that hands over its own buffers - V4L2, AVFoundation - lays out a frame. */
+typedef enum lb_camera_pixels
 {
-public:
-	clip_writer() = default;
-	// NOLINTNEXTLINE(performance-trivially-destructible): Windows' finishes the file
-	~clip_writer();
+	LB_CAMERA_YUYV, /* packed Y0 Cb Y1 Cr, Windows' YUY2 */
+	LB_CAMERA_NV12  /* a luma plane, then Cb Cr interleaved at half size in both directions */
+} lb_camera_pixels;
 
-	clip_writer(const clip_writer&) = delete;
-	clip_writer& operator=(const clip_writer&) = delete;
-
-	// Whether this platform can record clips at all. Windows can, through Media Foundation's H.264
-	// encoder, though open still fails where that encoder is unusable; Linux ships no H.264 encoder.
-	static bool available();
-
-	bool open(const std::filesystem::path& path, int width, int height, int frames_per_second, std::string& error);
-	bool write(const video_frame& frame, std::string& error);
-
-	// Finishes the file; one that is never closed cannot be played back.
-	bool close(std::string& error);
-	bool is_open() const;
-	int frames() const;
-
-private:
-	struct impl;
-	impl* state = nullptr;
-};
-
-// Plays a clip back as captured frames, each with its time in seconds: a clip recorded here, or
-// a YUV4MPEG2 (.y4m) stream such as the standard video-conferencing test sequences, cropped to
-// the capture's shape about its centre.
-class clip_reader
+typedef struct lb_camera_layout
 {
-public:
-	clip_reader() = default;
-	~clip_reader();
+	lb_camera_pixels pixels;
+	int32_t width;
+	int32_t height;
+	int32_t stride; /* bytes from one row to the next, in both of NV12's planes */
+} lb_camera_layout;
 
-	clip_reader(const clip_reader&) = delete;
-	clip_reader& operator=(const clip_reader&) = delete;
+/* One camera buffer as the frame capture delivers: width x height, chroma half width. A camera that would not deliver
+   that size has the middle of its picture at that shape scaled to it, as a y4m stream is. False when the buffer is too
+   short for its layout, or the frame's allocator refuses. */
+bool lb_convert_camera_frame(const lb_camera_layout* layout, dd_view_u8 bytes, int32_t width, int32_t height,
+                             lb_frame* frame);
 
-	// Frames come out at `width` x `height` whatever size the clip was recorded at. Linux has no
-	// H.264 decoder to replay a recorded MP4, so it opens YUV4MPEG2 streams alone.
-	bool open(const std::filesystem::path& path, int width, int height, std::string& error);
+/* Whether a clip is a YUV4MPEG2 stream, by its extension. */
+bool lb_is_y4m(dd_string path);
 
-	// False at the end of the clip; `error` is set only when something went wrong.
-	bool read(video_frame& frame, double& seconds, std::string& error);
-	void close();
+#ifdef __cplusplus
+}
+#endif
 
-private:
-	struct impl;
-	impl* state = nullptr;
-};
-
-enum class still_result
-{
-	loaded,
-	failed,      // missing, damaged or not a picture
-	unsupported, // this platform cannot decode pictures at all
-};
-
-// A still picture - a PNG in samples/, or anything else the platform can decode - scaled to
-// `width` x `height` and converted to planes as the camera delivers them: BT.601 at video range,
-// chroma half width. libdesktop decodes it, through WIC on Windows, on any thread, and the whole
-// picture, whatever its shape, is resampled to that size as a camera's frames are, averaging
-// where it shrinks. `error` says why a picture was not loaded.
-still_result load_still(const std::filesystem::path& path, int width, int height, video_frame& frame,
-                        std::string& error);
-
-// How a camera that hands over its own buffers - Linux's V4L2 - lays out a frame.
-enum class camera_pixels
-{
-	yuyv, // packed Y0 Cb Y1 Cr, Windows' YUY2
-	nv12, // a luma plane, then Cb Cr interleaved at half size in both directions
-};
-
-struct camera_layout
-{
-	camera_pixels pixels = camera_pixels::yuyv;
-	int width = 0;
-	int height = 0;
-	int stride = 0; // bytes from one row to the next, in both of NV12's planes
-};
-
-// One camera buffer as the frame capture delivers: `width` x `height`, chroma half width. A
-// camera that would not deliver that size has the middle of its picture at that shape scaled to
-// it, as a y4m stream is. False when the buffer is too short for its layout.
-bool convert_camera_frame(const camera_layout& layout, const uint8_t* bytes, size_t length, int width, int height,
-                          video_frame& frame);
+#endif

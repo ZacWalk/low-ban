@@ -7,7 +7,7 @@
 #include "face.h"
 
 // clang-format off
-const uint8_t expression_prior[expression_prior_cells * expression_prior_cells] = {
+const uint8_t lb_expression_prior[LB_EXPRESSION_PRIOR_CELLS * LB_EXPRESSION_PRIOR_CELLS] = {
 	  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
 	  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
 	  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,

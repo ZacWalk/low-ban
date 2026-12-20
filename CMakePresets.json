@@ -109,6 +109,24 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "asan",
+      "displayName": "Debug with AddressSanitizer (Windows)",
+      "inherits": "debug",
+      "cacheVariables": {"LOW_BAN_SANITIZE": "ON"}
+    },
+    {
+      "name": "linux-asan",
+      "displayName": "Debug with AddressSanitizer and UBSan (Linux)",
+      "inherits": "linux-debug",
+      "cacheVariables": {"LOW_BAN_SANITIZE": "ON"}
+    },
+    {
+      "name": "macos-asan",
+      "displayName": "Debug with AddressSanitizer (macOS)",
+      "inherits": "macos-debug",
+      "cacheVariables": {"LOW_BAN_SANITIZE": "ON"}
     }
   ],
   "buildPresets": [
@@ -159,6 +177,21 @@
         "-k",
         "0"
       ]
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "nativeToolOptions": ["-k", "0"]
+    },
+    {
+      "name": "linux-asan",
+      "configurePreset": "linux-asan",
+      "nativeToolOptions": ["-k", "0"]
+    },
+    {
+      "name": "macos-asan",
+      "configurePreset": "macos-asan",
+      "nativeToolOptions": ["-k", "0"]
     }
   ],
   "testPresets": [
@@ -227,6 +260,24 @@
       "execution": {
         "noTestsAction": "error"
       }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {"outputOnFailure": true, "verbosity": "verbose"},
+      "execution": {"noTestsAction": "error"}
+    },
+    {
+      "name": "linux-asan",
+      "configurePreset": "linux-asan",
+      "output": {"outputOnFailure": true, "verbosity": "verbose"},
+      "execution": {"noTestsAction": "error"}
+    },
+    {
+      "name": "macos-asan",
+      "configurePreset": "macos-asan",
+      "output": {"outputOnFailure": true, "verbosity": "verbose"},
+      "execution": {"noTestsAction": "error"}
     }
   ]
 }
