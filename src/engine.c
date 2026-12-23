@@ -907,7 +907,7 @@ static dd_status request_source(lb_engine* e, bool start, dd_string path, int32_
 	if (!e->retiring && (e->capture_running || e->analysis_running))
 	{
 		sys_atomic_store_u32(&e->retired, 0);
-		const dd_status status = sys_queue_post(&e->retire_queue, retire_source, e, (dd_view_u8){0}, NULL);
+		const dd_status status = sys_queue_post(&e->retire_queue, retire_source, e, (dd_view_u8){0});
 		if (status != DD_OK)
 		{
 			return status;
