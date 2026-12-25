@@ -90,9 +90,18 @@ static void h264_check(dd_test* t)
 	DD_EXPECT(t, lb_h264_check(false, NULL) == answer);
 }
 
+/* True when this thread entered the media apartment and must leave it; a thread that could not is skipped. */
+static bool enter_media(void)
+{
+	bool entered = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	return lb_media_thread_enter(&entered, &error) == DD_OK && entered;
+}
+
 static void baseline(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	bool started;
 	lb_h264_settings settings;
 	lb_h264_wire* wire = NULL;
@@ -230,7 +239,7 @@ static void baseline(dd_test* t)
 
 static void clip(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	bool started;
 	uint8_t path_storage[4096];
 	dd_string path;
@@ -546,7 +555,7 @@ static void still_too_large(dd_test* t)
 /* The call session on synthetic frames and landmarks at a camera's 30 frames a second. */
 static void session(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	const bool started = media ? lb_media_start() : false;
 	lb_plane scene;
 	lb_plane luma;
@@ -755,7 +764,7 @@ static void session_refused(dd_test* t)
    to open again in. */
 static void session_baseline_refused(dd_test* t)
 {
-	const bool media = lb_media_thread_enter();
+	const bool media = enter_media();
 	const bool started = media ? lb_media_start() : false;
 	lb_h264_settings settings = lb_h264_default_settings();
 	settings.width = 160;

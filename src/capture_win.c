@@ -78,10 +78,15 @@ static bool wide_path(dd_string path, WCHAR* out, int32_t capacity)
 	return true;
 }
 
-bool lb_media_thread_enter(void)
+dd_status lb_media_thread_enter(bool* entered, dd_error* error)
 {
 	const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-	return SUCCEEDED(hr);
+	*entered = SUCCEEDED(hr);
+	if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE)
+	{
+		return DD_OK;
+	}
+	return failure(error, "COM could not be initialised on this thread", hr);
 }
 
 void lb_media_thread_leave(void)

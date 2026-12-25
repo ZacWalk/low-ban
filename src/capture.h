@@ -15,9 +15,10 @@ extern "C"
 
 /* Readies the calling thread for media work - on Windows, COM's multithreaded apartment, which Media Foundation's
    synchronous reader and the H.264 baseline's transforms ask of the thread that drives them - and undoes it. Other
-   systems have no apartments: entering always succeeds. Every lb_media_thread_enter that succeeded is paired with one
-   lb_media_thread_leave on the same thread. */
-bool lb_media_thread_enter(void);
+   systems have no apartments: entering always succeeds. A thread already in another apartment is used as it is, and
+   *entered is false; any other failure answers an error, and the thread must do no media work. Every enter that set
+   *entered is paired with one lb_media_thread_leave on the same thread. */
+dd_status lb_media_thread_enter(bool* entered, dd_error* error);
 void lb_media_thread_leave(void);
 bool lb_is_mta_thread(void);
 

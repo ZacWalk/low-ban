@@ -239,13 +239,21 @@ typedef struct mta_call
 static void mta_thread(void* ctx)
 {
 	mta_call* call = ctx;
-	if (!lb_media_thread_enter())
+	bool entered = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (lb_media_thread_enter(&entered, &error) != DD_OK)
 	{
-		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr("could not initialise the console MTA\n"), NULL);
+		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr("could not initialise the console MTA: "), NULL);
+		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr(error.text), NULL);
+		sys_console_write_text(SYS_STREAM_ERR, dd_string_cstr("\n"), NULL);
 		return;
 	}
 	call->result = call->fn(call->ctx);
-	lb_media_thread_leave();
+	if (entered)
+	{
+		lb_media_thread_leave();
+	}
 }
 
 /* A plain thread rather than a pool's: it makes one call and is joined at once, with nothing to stop, wait for or

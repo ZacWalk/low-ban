@@ -95,10 +95,10 @@ set(low_ban_core_sources
 if(WIN32)
     list(APPEND low_ban_core_sources src/baseline_win.c src/capture_win.c)
 elseif(APPLE)
-    list(APPEND low_ban_core_sources src/baseline_none.c src/capture_macos.m)
+    list(APPEND low_ban_core_sources src/baseline_none.c src/capture_macos.m src/clip_posix.c)
     set_source_files_properties(src/capture_macos.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
-    list(APPEND low_ban_core_sources src/baseline_none.c src/capture_linux.c)
+    list(APPEND low_ban_core_sources src/baseline_none.c src/capture_linux.c src/clip_posix.c)
 endif()
 
 add_library(low_ban_core STATIC ${low_ban_core_sources})
@@ -148,6 +148,22 @@ set_target_properties(low-ban PROPERTIES
 )
 if(LOW_BAN_SANITIZE)
     set_target_properties(low-ban PROPERTIES DEBUG_POSTFIX "-asan")
+endif()
+# macOS ends an app that opens the camera without saying why: the bundle's Info.plist, libdesktop's, gains the reason.
+if(APPLE)
+    get_target_property(low_ban_plist low-ban MACOSX_BUNDLE_INFO_PLIST)
+    if(low_ban_plist AND EXISTS "${low_ban_plist}")
+        file(READ "${low_ban_plist}" low_ban_plist_text)
+        if(NOT low_ban_plist_text MATCHES "NSCameraUsageDescription")
+            string(REPLACE "</dict>"
+                "\t<key>NSCameraUsageDescription</key>\n\t<string>low-ban films you to compare how each codec sends your picture.</string>\n</dict>"
+                low_ban_plist_text "${low_ban_plist_text}")
+        endif()
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/low-ban-Info.plist" CONTENT "${low_ban_plist_text}" @ONLY)
+        set_target_properties(low-ban PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/low-ban-Info.plist")
+    else()
+        message(FATAL_ERROR "low-ban: libdesktop made no Info.plist to add the camera's usage description to")
+    endif()
 endif()
 
 include(CTest)

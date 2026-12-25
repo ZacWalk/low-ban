@@ -52,7 +52,7 @@ struct lb_engine
 	sys_queue* retire_queues[1];
 	sys_strand retire_strand;
 	lb_source_request pending;
-	bool retiring;
+	uint32_t retiring; /* atomic: set and cleared by the UI thread, read by any */
 	uint32_t retired;
 
 	uint32_t show_faces;    /* atomic: set by the UI thread, read by the analysis thread once a frame */
@@ -227,7 +227,7 @@ static void bump(lb_engine* e)
 static void set_status(lb_engine* e, const char* text)
 {
 	sys_mutex_lock_exclusive(&e->status_lock);
-	const bool failed = lb_engine_camera_failed(e);
+	const bool failed = sys_atomic_load_u32(&e->camera_failed) != 0;
 	if (!failed)
 	{
 		copy_into(e->status, sizeof e->status, dd_string_cstr(text));
@@ -243,7 +243,7 @@ static void set_status(lb_engine* e, const char* text)
 static void withdraw_status(lb_engine* e, const char* text)
 {
 	sys_mutex_lock_exclusive(&e->status_lock);
-	const bool withdrawn = !lb_engine_camera_failed(e) && strcmp(e->status, text) == 0;
+	const bool withdrawn = sys_atomic_load_u32(&e->camera_failed) == 0 && strcmp(e->status, text) == 0;
 	if (withdrawn)
 	{
 		e->status[0] = 0;
@@ -275,6 +275,18 @@ static void set_fps(lb_engine* e, double* field, double fps)
 static bool stopping(const lb_engine* e)
 {
 	return sys_atomic_load_u32(&e->stopping) != 0;
+}
+
+static bool retiring(const lb_engine* e)
+{
+	return sys_atomic_load_u32(&e->retiring) != 0;
+}
+
+static void signal_stop(lb_engine* e)
+{
+	sys_atomic_store_u32(&e->stopping, 1);
+	sys_event_set(&e->stop_event);
+	sys_event_set(&e->wake);
 }
 
 /* Waits up to ms, or until the threads are asked to end. */
@@ -493,6 +505,23 @@ static void cannot_replay(lb_engine* e, const char* name, const char* why)
 	set_status(e, (const char*)text);
 }
 
+/* Either thread's failure ends the whole source: both threads are asked to stop, so a camera is closed rather than
+   left filming with nothing to code its frames, and the reason is said the way the source's own failure would be. */
+static void fail_source(lb_engine* e, const char* why)
+{
+	signal_stop(e);
+	if (e->replay)
+	{
+		char name[NAME_CAP];
+		copy_into(name, sizeof name, sys_path_file_name(dd_string_cstr(e->source_path)));
+		cannot_replay(e, name, why);
+	}
+	else
+	{
+		fail_camera(e, why);
+	}
+}
+
 static void replay_still(lb_engine* e, const char* name)
 {
 	frame_rate rate;
@@ -591,9 +620,15 @@ static void replay_clip(lb_engine* e, const char* name)
 static void capture_thread(void* ctx)
 {
 	lb_engine* e = (lb_engine*)ctx;
-	const bool media = lb_media_thread_enter();
+	bool media = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
 	sys_thread_set_name(dd_string_cstr("capture"));
-	if (!e->replay)
+	if (lb_media_thread_enter(&media, &error) != DD_OK)
+	{
+		fail_source(e, error.text);
+	}
+	else if (!e->replay)
 	{
 		capture_loop(e);
 	}
@@ -640,7 +675,7 @@ static void analysis_loop(lb_engine* e)
 	{
 		char text[LB_STATUS_CAP];
 		(void)snprintf(text, sizeof text, "the call could not be set up: %s", error.text);
-		set_status(e, text);
+		fail_source(e, text);
 		return;
 	}
 	lb_frame_init(&frame, e->alloc);
@@ -724,9 +759,20 @@ static void analysis_loop(lb_engine* e)
 static void analysis_thread(void* ctx)
 {
 	lb_engine* e = (lb_engine*)ctx;
-	const bool media = lb_media_thread_enter();
+	bool media = false;
+	dd_error error;
+	memset(&error, 0, sizeof error);
 	sys_thread_set_name(dd_string_cstr("analysis"));
-	analysis_loop(e);
+	if (lb_media_thread_enter(&media, &error) != DD_OK)
+	{
+		char text[LB_STATUS_CAP];
+		(void)snprintf(text, sizeof text, "the call could not be set up: %s", error.text);
+		fail_source(e, text);
+	}
+	else
+	{
+		analysis_loop(e);
+	}
 	if (media)
 	{
 		lb_media_thread_leave();
@@ -785,13 +831,6 @@ dd_status lb_engine_create(sys_tasks* tasks, const dd_allocator* alloc, lb_engin
 	}
 	*out = e;
 	return DD_OK;
-}
-
-static void signal_stop(lb_engine* e)
-{
-	sys_atomic_store_u32(&e->stopping, 1);
-	sys_event_set(&e->stop_event);
-	sys_event_set(&e->wake);
 }
 
 static void join_source(lb_engine* e)
@@ -884,11 +923,11 @@ static void begin(lb_engine* e, bool replay, dd_string source, int32_t width, in
 
 void lb_engine_poll(lb_engine* e)
 {
-	if (!e->retiring || sys_atomic_load_u32(&e->retired) == 0)
+	if (!retiring(e) || sys_atomic_load_u32(&e->retired) == 0)
 	{
 		return;
 	}
-	e->retiring = false;
+	sys_atomic_store_u32(&e->retiring, 0);
 	e->capture_running = false;
 	e->analysis_running = false;
 	clear_source(e);
@@ -904,7 +943,7 @@ static dd_status request_source(lb_engine* e, bool start, dd_string path, int32_
 	{
 		return DD_TOO_LARGE;
 	}
-	if (!e->retiring && (e->capture_running || e->analysis_running))
+	if (!retiring(e) && (e->capture_running || e->analysis_running))
 	{
 		sys_atomic_store_u32(&e->retired, 0);
 		const dd_status status = sys_queue_post(&e->retire_queue, retire_source, e, (dd_view_u8){0});
@@ -912,11 +951,11 @@ static dd_status request_source(lb_engine* e, bool start, dd_string path, int32_
 		{
 			return status;
 		}
-		e->retiring = true;
+		sys_atomic_store_u32(&e->retiring, 1);
 		signal_stop(e);
 		bump(e);
 	}
-	if (e->retiring)
+	if (retiring(e))
 	{
 		e->pending.start = start;
 		e->pending.width = width;
@@ -951,7 +990,7 @@ dd_status lb_engine_stop(lb_engine* e)
 
 bool lb_engine_transitioning(const lb_engine* e)
 {
-	return e->retiring;
+	return retiring(e);
 }
 
 void lb_engine_set_show_faces(lb_engine* e, bool show)
@@ -971,23 +1010,23 @@ void lb_engine_set_recording(lb_engine* e, bool on)
 
 bool lb_engine_recording(const lb_engine* e)
 {
-	return !e->retiring && sys_atomic_load_u32(&e->recording) != 0;
+	return !retiring(e) && sys_atomic_load_u32(&e->recording) != 0;
 }
 
 bool lb_engine_filming(const lb_engine* e)
 {
-	return !e->retiring && sys_atomic_load_u32(&e->filming) != 0;
+	return !retiring(e) && sys_atomic_load_u32(&e->filming) != 0;
 }
 
 bool lb_engine_camera_failed(const lb_engine* e)
 {
-	return !e->retiring && sys_atomic_load_u32(&e->camera_failed) != 0;
+	return !retiring(e) && sys_atomic_load_u32(&e->camera_failed) != 0;
 }
 
 dd_string lb_engine_replay_name(lb_engine* e, dd_slice_u8 storage)
 {
 	dd_string name;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return copy_out(sys_path_file_name(dd_string_cstr(e->pending.path)), storage);
 	}
@@ -1000,7 +1039,7 @@ dd_string lb_engine_replay_name(lb_engine* e, dd_slice_u8 storage)
 dd_string lb_engine_status(lb_engine* e, dd_slice_u8 storage)
 {
 	dd_string status;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return dd_string_make(NULL, 0);
 	}
@@ -1012,7 +1051,7 @@ dd_string lb_engine_status(lb_engine* e, dd_slice_u8 storage)
 
 bool lb_engine_latest(lb_engine* e, lb_render_state* out)
 {
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return false;
 	}
@@ -1039,7 +1078,7 @@ bool lb_engine_latest(lb_engine* e, lb_render_state* out)
 
 bool lb_engine_has_output(lb_engine* e)
 {
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return false;
 	}
@@ -1060,7 +1099,7 @@ uint64_t lb_engine_generation(const lb_engine* e)
 double lb_engine_source_fps(lb_engine* e)
 {
 	double fps = 0.0;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return 0.0;
 	}
@@ -1073,7 +1112,7 @@ double lb_engine_source_fps(lb_engine* e)
 double lb_engine_processed_fps(lb_engine* e)
 {
 	double fps = 0.0;
-	if (e->retiring)
+	if (retiring(e))
 	{
 		return 0.0;
 	}

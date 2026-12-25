@@ -1,5 +1,4 @@
-/* What capture.c shares with the systems' capture backends, capture_win.c, capture_linux.c and capture_macos.m. Like
-   capture.h, it names no system's API. */
+/* What capture.c shares with the camera and clip backends. Like capture.h, it names no system's API. */
 #ifndef LB_CAPTURE_INTERNAL_H
 #define LB_CAPTURE_INTERNAL_H
 

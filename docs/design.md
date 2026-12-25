@@ -27,6 +27,7 @@ recognition, so SFace is never fetched.
 | `baseline_win.c` | The H.264 baseline through Media Foundation, and its probe; `baseline_none.c` where it never opens |
 | `capture.c` | Stills, YUV4MPEG2 replay, the conversion and framing every backend shares, the console modes' thread |
 | `capture_win.c`, `capture_linux.c`, `capture_macos.m` | The camera through Media Foundation, V4L2 and AVFoundation |
+| `clip_posix.c` | Linux and macOS clip handling: YUV4MPEG2 replay, no recording |
 | `image.c` | Planes, frames and byte buffers, the types everything downstream works on, and their pixel operations |
 | `samples.c`, `mode.c` | The files in `samples/`, sorted by name; the command line's modes |
 | `main.c`, `views.c` | The application's state, commands and timer; the one view: a command bar, three panes, a status line |
@@ -74,7 +75,8 @@ The console modes run on a fresh thread through `lb_run_on_mta`, since the main 
 - **Dedicated threads.** The capture and analysis threads are the engine's own `sys_thread`s, not pool work
   ([threads.md](../../dd/docs/threads.md#where-work-runs)): the capture loop is real time, and on Windows each enters
   COM's multithreaded apartment, which Media Foundation's synchronous reader and the H.264 transforms ask of the thread
-  that drives them. `lb_media_thread_enter` does nothing on Linux and macOS. `begin` sets the new source after the old
+  that drives them. A thread already in another apartment is used as it is; any other failure to enter fails the
+  source. `lb_media_thread_enter` does nothing on Linux and macOS. `begin` sets the new source after the old
   one has fully retired, and starts the analysis thread, then capture. Shutdown and evaluation use separate serial
   strands on a two-worker scheduler so cancelling evaluation does not hold up source teardown.
 - **Latest slots, not posts.** Frames and results cross through slots where the newest wins
@@ -97,6 +99,9 @@ The console modes run on a fresh thread through `lb_run_on_mta`, since the main 
   completion. The UI timer clears the old slots and applies only the newest source request. A normal window close
   keeps the window responsive with a closing status until the current source and evaluation have finished. A slow
   driver can delay completion but cannot block the UI loop; there is no forced timeout that abandons a recording.
+  A thread that cannot work - analysis without its call session, either without its apartment - stops both through
+  `fail_source`, so the camera closes rather than filming on unanalysed, and the status says why. `retiring` is
+  atomic: the UI thread sets and clears it, and the media threads' status writers do not consult it.
   If the platform ends the loop directly, final teardown still waits before freeing worker-owned state.
 - **The agent's waits.** `camera_start` and `replay_start` answer through `ui_agent_call_answer_when` once the engine
   has a coded picture or a status, or after 30 s. The analysis thread fills the output slot before it says anything
